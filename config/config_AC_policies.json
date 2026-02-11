@@ -1,0 +1,42 @@
+{
+  "Reference": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+    "adoption_cooler": {
+      "activated":true,
+      "market_share_coefficients":"project/input/investment/ceren_market_share_coefficients.csv"
+    },
+    "simple":{
+      "figures": true,
+      "quintiles": true
+    }
+  },
+  "Reference_ACP": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+    "adoption_cooler": {
+      "activated":true,
+      "market_share_coefficients":"project/input/investment/ceren_market_share_coefficients.csv",
+      "ms_cooler_built":"project/input/investment/market_share_cooler_construction_acp.csv",
+      "subsidies":"project/input/policies/ac_subsidies_acp_chap3.csv"
+    },
+    "simple":{
+      "figures": true,
+      "quintiles": true
+    }
+  },
+  "Reference_ACM": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+    "adoption_cooler": {
+      "activated":true,
+      "market_share_coefficients":"project/input/investment/ceren_market_share_coefficients.csv",
+      "tax_rate":"project/input/policies/ac_tax_rate_acm_chap3.csv",
+      "ms_cooler_built":"project/input/investment/market_share_cooler_construction_acm.csv"
+    },
+    "simple":{
+      "figures": true,
+      "quintiles": true
+    }
+  }
+}

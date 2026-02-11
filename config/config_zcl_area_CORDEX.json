@@ -1,0 +1,262 @@
+{
+  "Reference": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+
+    "climate_data": {
+      "day": "project/input/climatic/EOBS/climatic_data_daily_H1a_all.csv"
+    },
+
+    "adoption_cooler": { "activated": true },
+
+    "urban_rural": {
+      "activated": true,
+      "a_table": "project/input/stock/a_urban_by_zone_and_housing_type.csv",
+      "level_name": "Area",
+      "national_key": "H1a"
+    },
+
+    "climate_zone_run": {
+      "activated": true,
+      "zcl": "H1a",
+      "temperature_difference": "project/input/technical/external_temperature_difference.csv",
+      "days_heating_factor": "project/input/technical/days_heating_season_factor.csv"
+    },
+
+    "climate_model": { "climate_model": "CNRM_ARPEGE51" },
+
+    "simple": { "figures": false, "quintiles": true }
+  },
+
+  "H1a": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+
+    "climate_data": {
+      "day": "project/input/climatic/EOBS/climatic_data_daily_H1a_all.csv"
+    },
+
+    "adoption_cooler": { "activated": true },
+
+    "urban_rural": {
+      "activated": true,
+      "a_table": "project/input/stock/a_urban_by_zone_and_housing_type.csv",
+      "level_name": "Area",
+      "national_key": "H1a"
+    },
+
+    "climate_zone_run": {
+      "activated": true,
+      "zcl": "H1a",
+      "temperature_difference": "project/input/technical/external_temperature_difference.csv",
+      "days_heating_factor": "project/input/technical/days_heating_season_factor.csv"
+    },
+
+    "climate_model": { "climate_model": "CNRM_ARPEGE51" },
+
+    "simple": { "figures": false, "quintiles": true }
+  },
+
+  "H1b": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+
+    "climate_data": {
+      "day": "project/input/climatic/EOBS/climatic_data_daily_H1b_all.csv"
+    },
+
+    "adoption_cooler": { "activated": true },
+
+    "urban_rural": {
+      "activated": true,
+      "a_table": "project/input/stock/a_urban_by_zone_and_housing_type.csv",
+      "level_name": "Area",
+      "national_key": "H1b"
+    },
+
+    "climate_zone_run": {
+      "activated": true,
+      "zcl": "H1b",
+      "temperature_difference": "project/input/technical/external_temperature_difference.csv",
+      "days_heating_factor": "project/input/technical/days_heating_season_factor.csv"
+    },
+
+    "climate_model": { "climate_model": "CNRM_ARPEGE51" },
+
+    "simple": { "figures": false, "quintiles": true }
+  },
+
+  "H1c": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+
+    "climate_data": {
+      "day": "project/input/climatic/EOBS/climatic_data_daily_H1c_all.csv"
+    },
+
+    "adoption_cooler": { "activated": true },
+
+    "urban_rural": {
+      "activated": true,
+      "a_table": "project/input/stock/a_urban_by_zone_and_housing_type.csv",
+      "level_name": "Area",
+      "national_key": "H1c"
+    },
+
+    "climate_zone_run": {
+      "activated": true,
+      "zcl": "H1c",
+      "temperature_difference": "project/input/technical/external_temperature_difference.csv",
+      "days_heating_factor": "project/input/technical/days_heating_season_factor.csv"
+    },
+
+    "climate_model": { "climate_model": "CNRM_ARPEGE51" },
+
+    "simple": { "figures": false, "quintiles": true }
+  },
+
+  "H2a": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+
+    "climate_data": {
+      "day": "project/input/climatic/EOBS/climatic_data_daily_H2a_all.csv"
+    },
+
+    "adoption_cooler": { "activated": true },
+
+    "urban_rural": {
+      "activated": true,
+      "a_table": "project/input/stock/a_urban_by_zone_and_housing_type.csv",
+      "level_name": "Area",
+      "national_key": "H2a"
+    },
+
+    "climate_zone_run": {
+      "activated": true,
+      "zcl": "H2a",
+      "temperature_difference": "project/input/technical/external_temperature_difference.csv",
+      "days_heating_factor": "project/input/technical/days_heating_season_factor.csv"
+    },
+
+    "climate_model": { "climate_model": "CNRM_ARPEGE51" },
+
+    "simple": { "figures": false, "quintiles": true }
+  },
+
+  "H2b": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+
+    "climate_data": {
+      "day": "project/input/climatic/EOBS/climatic_data_daily_H2b_all.csv"
+    },
+
+    "adoption_cooler": { "activated": true },
+
+    "urban_rural": {
+      "activated": true,
+      "a_table": "project/input/stock/a_urban_by_zone_and_housing_type.csv",
+      "level_name": "Area",
+      "national_key": "H2b"
+    },
+
+    "climate_zone_run": {
+      "activated": true,
+      "zcl": "H2b",
+      "temperature_difference": "project/input/technical/external_temperature_difference.csv",
+      "days_heating_factor": "project/input/technical/days_heating_season_factor.csv"
+    },
+
+    "climate_model": { "climate_model": "CNRM_ARPEGE51" },
+
+    "simple": { "figures": false, "quintiles": true }
+  },
+
+  "H2c": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+
+    "climate_data": {
+      "day": "project/input/climatic/EOBS/climatic_data_daily_H2c_all.csv"
+    },
+
+    "adoption_cooler": { "activated": true },
+
+    "urban_rural": {
+      "activated": true,
+      "a_table": "project/input/stock/a_urban_by_zone_and_housing_type.csv",
+      "level_name": "Area",
+      "national_key": "H2c"
+    },
+
+    "climate_zone_run": {
+      "activated": true,
+      "zcl": "H2c",
+      "temperature_difference": "project/input/technical/external_temperature_difference.csv",
+      "days_heating_factor": "project/input/technical/days_heating_season_factor.csv"
+    },
+
+    "climate_model": { "climate_model": "CNRM_ARPEGE51" },
+
+    "simple": { "figures": false, "quintiles": true }
+  },
+
+  "H2d": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+
+    "climate_data": {
+      "day": "project/input/climatic/EOBS/climatic_data_daily_H2d_all.csv"
+    },
+
+    "adoption_cooler": { "activated": true },
+
+    "urban_rural": {
+      "activated": true,
+      "a_table": "project/input/stock/a_urban_by_zone_and_housing_type.csv",
+      "level_name": "Area",
+      "national_key": "H2d"
+    },
+
+    "climate_zone_run": {
+      "activated": true,
+      "zcl": "H2d",
+      "temperature_difference": "project/input/technical/external_temperature_difference.csv",
+      "days_heating_factor": "project/input/technical/days_heating_season_factor.csv"
+    },
+
+    "climate_model": { "climate_model": "CNRM_ARPEGE51" },
+
+    "simple": { "figures": false, "quintiles": true }
+  },
+
+  "H3": {
+    "file": "project/config/reference_hp_diff_ac.json",
+    "end": 2051,
+
+    "climate_data": {
+      "day": "project/input/climatic/EOBS/climatic_data_daily_H3_all.csv"
+    },
+
+    "adoption_cooler": { "activated": true },
+
+    "urban_rural": {
+      "activated": true,
+      "a_table": "project/input/stock/a_urban_by_zone_and_housing_type.csv",
+      "level_name": "Area",
+      "national_key": "H3"
+    },
+
+    "climate_zone_run": {
+      "activated": true,
+      "zcl": "H3",
+      "temperature_difference": "project/input/technical/external_temperature_difference.csv",
+      "days_heating_factor": "project/input/technical/days_heating_season_factor.csv"
+    },
+
+    "climate_model": { "climate_model": "CNRM_ARPEGE51" },
+
+    "simple": { "figures": false, "quintiles": true }
+  }
+}
