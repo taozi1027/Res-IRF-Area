@@ -2148,7 +2148,7 @@ class AgentBuildings(ThermalBuildings):
                 cst = cst.unstack('Heating system final')
                 
                 # ==============================================================================
-                # >>> 修复点 1: 强制广播对齐。防止 Area 维度导致的 Pandas 隐性 Index 错位 <<<
+                # Index alignment for constant term to ensure it is correctly added to the utility
                 # ==============================================================================
                 from project.utils import reindex_mi
                 cst_aligned = reindex_mi(cst, _utility_ini.index)
@@ -2176,7 +2176,7 @@ class AgentBuildings(ThermalBuildings):
                 elif _option == 'price_elasticity':
                     heater_ref = 'Electricity-Heat pump water'
                     # ==============================================================================
-                    # >>> 修复点 2: 废除硬编码 .iloc[0]，改用全局真实的加权平均成本 <<<
+                    # Remove hardcoding of cost by calculating a weighted average cost based on the market share of the reference heater
                     # ==============================================================================
                     avg_cost_ref = (_cost_heater.loc[:, heater_ref] * _flow).sum() / _flow.sum()
                     
@@ -2298,7 +2298,7 @@ class AgentBuildings(ThermalBuildings):
                                                          _bill_saved.index)).T / 1000
         utility_bill_saving = utility_bill_saving.loc[:, choice_heater]
 
-        utility_subsidies = _subsidies_total * self.preferences_heater['subsidy'] / 1000
+        utility_subsidies = (_subsidies_total * self.preferences_heater['subsidy'] / 1000).reindex(columns=choice_heater)
 
         _cost_heater = _cost_heater.reindex(index).reindex(choice_heater, axis=1)
         pref_investment = reindex_mi(self.preferences_heater['cost'], index)
@@ -2310,15 +2310,6 @@ class AgentBuildings(ThermalBuildings):
                 utility_inertia.index.get_level_values('Heating system') == hs, hs] = self.preferences_heater['status_quo_bias']
 
         utility = utility_inertia + utility_cost + utility_bill_saving + utility_subsidies
-        # ==================== 诊断 NaN 幽灵 ====================
-        if utility.isna().any().any():
-            print(f"\n--- 发现隐形 NaN 错位! Year: {self.year} ---")
-            print(f"Cost NaNs: {utility_cost.isna().sum().sum()}")
-            print(f"Bill NaNs: {utility_bill_saving.isna().sum().sum()}")
-            print(f"Subs NaNs: {utility_subsidies.isna().sum().sum()}")
-            print(f"Inertia NaNs: {utility_inertia.isna().sum().sum()}")
-            print("------------------------------------------\n")
-        # =======================================================
 
         if _cost_financing is not None:
             _cost_financing = _cost_financing.loc[index, :]
@@ -3049,21 +3040,46 @@ class AgentBuildings(ThermalBuildings):
         return 
     
 
+    # ===================================================================
+    # New version allowing urban/rural split
     def endogenous_market_share_cooler(self, stock, calibration=False):
+        import numpy as np # 确保能使用 np.where 
+        
         year = self.year
         climate_model = self.climate_model
         
+        # ==============================================================================
+        # Version 4.2: Urban/Rural input CDD split (Soft-coded in Config)
+        # ==============================================================================
         if self.zcl_thermal_parameters.get('activated'):
             zcl = self.zcl_thermal_parameters.get('zcl')
-            cdd26_deciles_path = os.path.join('project','input','climatic','rolled_cdd26_deciles_{}_zcl{}.csv'.format(climate_model,zcl))
-            ltcdd26_deciles_path = os.path.join('project','input','climatic','rolled_lt20_cdd26_deciles_{}_zcl{}.csv'.format(climate_model,zcl))
         else:
-            cdd26_deciles_path = os.path.join('project','input','climatic','rolled_cdd26_deciles_{}.csv'.format(climate_model))
-            ltcdd26_deciles_path = os.path.join('project','input','climatic','rolled_lt20_cdd26_deciles_{}.csv'.format(climate_model))
-        cdd26_deciles = get_pandas(cdd26_deciles_path)[str(year)]
+            zcl = 'France'
+            
+        has_area = 'Area' in stock.index.names
 
-        # ltcdd26_deciles_path = os.path.join('project','input','climatic','rolled_lt20_cdd26_deciles_{}.csv'.format(climate_model))
-        ltcdd26_deciles = get_pandas(ltcdd26_deciles_path)[str(year)]
+        cooler_config = self._resources_data['cooling_adoption'] 
+        
+        if has_area:
+            # Start reading CDD data with Urban/Rural split, if activated in Config (otherwise fallback to _all)
+            cdd_urban_path = cooler_config.get('cdd_urban') or os.path.join('project', 'input', 'climatic', 'CORDEX', f'cdd26_deciles_{climate_model}_{zcl}_urban.csv')
+            cdd_rural_path = cooler_config.get('cdd_rural') or os.path.join('project', 'input', 'climatic', 'CORDEX', f'cdd26_deciles_{climate_model}_{zcl}_rural.csv')
+            lt_urban_path = cooler_config.get('lt_urban') or os.path.join('project', 'input', 'climatic', 'CORDEX', f'ltcdd26_deciles_{climate_model}_{zcl}_urban.csv')
+            lt_rural_path = cooler_config.get('lt_rural') or os.path.join('project', 'input', 'climatic', 'CORDEX', f'ltcdd26_deciles_{climate_model}_{zcl}_rural.csv')
+            
+            cdd26_urban = get_pandas(cdd_urban_path)[str(year)]
+            cdd26_rural = get_pandas(cdd_rural_path)[str(year)]
+            ltcdd26_urban = get_pandas(lt_urban_path)[str(year)]
+            ltcdd26_rural = get_pandas(lt_rural_path)[str(year)]
+        else:
+            # Baseline (no urban/rural split), use _all files (same as before)
+            cdd_all_path = cooler_config.get('cdd_all') or os.path.join('project', 'input', 'climatic', 'CORDEX', f'cdd26_deciles_{climate_model}_{zcl}_all.csv')
+            lt_all_path = cooler_config.get('lt_all') or os.path.join('project', 'input', 'climatic', 'CORDEX', f'ltcdd26_deciles_{climate_model}_{zcl}_all.csv')
+            
+            cdd26_all = get_pandas(cdd_all_path)[str(year)]
+            ltcdd26_all = get_pandas(lt_all_path)[str(year)]
+        # ==============================================================================
+
 
         index = stock.index
         market_share = Series(False, index=index, dtype='float').to_frame().dot(Series(True, index=self._resources_data['index']['Cooling system']).to_frame().T)
@@ -3093,15 +3109,31 @@ class AgentBuildings(ThermalBuildings):
 
         p_ac_list = asarray([0]*ms_len)
         data_array = concat([market_share[coeffs_vars]]*10, ignore_index=True)
+        
+        # ==============================================================================
+        # Version 4.2 : Input CDD with Urban/Rural split (Soft-coded in Config)
+        # ==============================================================================
+        if has_area:
+            is_urban = (market_share['Area'] == 'Urban').values
+
         for idx in range(10):
-            data_array.loc[idx*ms_len:(idx+1)*ms_len-1, 'cdd26'] = asarray([cdd26_deciles.iloc[idx]]*ms_len)
-            # hypothesis : cdd long term and cdd are distributed the same way over the territory
-            data_array.loc[idx*ms_len:(idx+1)*ms_len-1, 'lt20_cdd26'] = [ltcdd26_deciles.iloc[idx]]*ms_len
+            start_idx = idx * ms_len
+            end_idx = (idx + 1) * ms_len
+            
+            if has_area:
+                data_array.loc[start_idx:end_idx-1, 'cdd26'] = np.where(is_urban, cdd26_urban.iloc[idx], cdd26_rural.iloc[idx])
+                data_array.loc[start_idx:end_idx-1, 'lt20_cdd26'] = np.where(is_urban, ltcdd26_urban.iloc[idx], ltcdd26_rural.iloc[idx])
+            else:
+                data_array.loc[start_idx:end_idx-1, 'cdd26'] = cdd26_all.iloc[idx]
+                data_array.loc[start_idx:end_idx-1, 'lt20_cdd26'] = ltcdd26_all.iloc[idx]
+        # ==============================================================================
+
         p_ac_array = exp(dot(data_array,coeffs_vals))/(1+exp(dot(data_array,coeffs_vals)))
         p_ac_calibration = exp(dot(data_array,coeffs_vals))
 
         for idx in range(10):
             p_ac_list = p_ac_list + p_ac_array[idx*ms_len:(idx+1)*ms_len]
+
         p_ac_list = p_ac_list/10
 
         # add price elasticity
@@ -3116,31 +3148,42 @@ class AgentBuildings(ThermalBuildings):
         ac_init_price = (ac_init_cost - ac_init_subsidies)*(1+ac_init_tax_rate)
 
         ac_elasticity = self._cooling_price_informations.get('price_elasticity')
+
         p_ac_list = (1+(ac_elasticity*(ac_price-ac_init_price)/ac_init_price))*p_ac_list
 
-        # verification of lower and upper limits 
+        # verification of lower and upper limits
         p_ac_list[p_ac_list<0] = 0.
         p_ac_list[p_ac_list>1] = 1.
 
         market_share['Electricity-AC'] = p_ac_list
-        
+
         # computation of second stage : AC -> split
         logit_split_dict = self._resources_data['cooling_adoption']['ms_coefficients'].to_dict()
+
         coeffs_vars = list(logit_split_dict.keys())
         coeffs_vals = asarray(list(logit_split_dict.values()))
 
         p_ac_split_list = asarray([0]*ms_len)
         data_array = concat([market_share[coeffs_vars]]*10, ignore_index=True)
+
         for idx in range(10):
-            data_array.loc[idx*ms_len:(idx+1)*ms_len-1, 'lt20_cdd26'] = [ltcdd26_deciles.iloc[idx]]*ms_len
+            start_idx = idx * ms_len
+            end_idx = (idx + 1) * ms_len
+
+            if has_area:
+                data_array.loc[start_idx:end_idx-1, 'lt20_cdd26'] = np.where(is_urban, ltcdd26_urban.iloc[idx], ltcdd26_rural.iloc[idx])
+            else:
+                data_array.loc[start_idx:end_idx-1, 'lt20_cdd26'] = ltcdd26_all.iloc[idx]
+
         p_ac_split_array = exp(dot(data_array,coeffs_vals))/(1+exp(dot(data_array,coeffs_vals)))
 
         for idx in range(10):
             p_ac_split_list = p_ac_split_list + p_ac_split_array[idx*ms_len:(idx+1)*ms_len]
+
         p_ac_split_list = p_ac_split_list/10
 
         market_share['Electricity-AC split'] = p_ac_split_list
-        
+
         # complete market share based on computed probabilities
         for ac_syst in self._resources_data['index']['Cooling system']:
             idx = market_share['Cooling system eol'] == ac_syst
@@ -3154,7 +3197,7 @@ class AgentBuildings(ThermalBuildings):
         market_share = market_share.set_index(ms_index)
         market_share = market_share[ms_cols]
 
-        # heat pump air as heater final implies AC heat pump air 
+        # heat pump air as heater final implies AC heat pump air
         idx_hpa = market_share.index.get_level_values('Heating system final')=='Electricity-Heat pump air'
         market_share.loc[idx_hpa, 'Electricity-Heat pump air'] = 1.
         market_share.loc[idx_hpa, 'Electricity-Portable unit'] = 0.
@@ -3162,12 +3205,9 @@ class AgentBuildings(ThermalBuildings):
 
         if calibration:
             return market_share, p_ac_calibration
-
         return market_share
     
 
-    # =====================================================================
-    # Old version: unweighted mean() calibration
     def cooler_sales_calibration(self,stock):
         market_share,exp_logit = self.endogenous_market_share_cooler(stock=stock,calibration=True)
 
@@ -3187,64 +3227,9 @@ class AgentBuildings(ThermalBuildings):
 
         const = self._resources_data['cooling_adoption']['adoption_coefficients'].to_dict().get('const')
         new_const = const - log((modelled_sales/reference_sales-(exp_logit)/(1+exp_logit))*(1+exp_logit)).mean()
-        # ==================== 空调基因检测 ====================
-        print(f"空调模块基因检测 (Year: {self.year})")
-        print(f"New Const (AC截距): {new_const}")
-        print(f"================================================\n")
-        # ==============================================================================
+        
         self._cooler_adoption_calibration = new_const/const
         return
-        '''
-    # =====================================================================
-    # New version: calibration with weighted mean() to better fit sales distribution across urban/rural
-    def cooler_sales_calibration(self, stock):
-        import numpy as np # 确保引入 numpy
-        
-        market_share,exp_logit = self.endogenous_market_share_cooler(stock=stock,calibration=True)
-
-        adoption = (market_share.T * stock).T
-        adoption = adoption.groupby(adoption.columns, axis=1).sum()
-        adoption.columns.names = ['Cooling system adoption']
-
-        save_adoption = adoption[adoption.index.get_level_values('Cooling system eol')=='No AC'].sum()
-        modelled_sales = save_adoption.loc[self._resources_data['index']['AC']].sum()
-        reference_sales = self._resources_data['cooling_adoption']['reference_sales'].loc[2017].sum()
-
-        if self.zcl_thermal_parameters.get('activated'):
-            # distribution of sales across zcl8 = init distribution of ac (all types) across zcl in init stock
-            dict_zcl_ratio_sales = {'H1a': 0.22, 'H1b': 0.08, 'H1c': 0.14, 'H2a': 0.04, 'H2b': 0.1, 'H2c': 0.11, 'H2d': 0.05, 'H3': 0.27}
-            reference_sales = reference_sales * dict_zcl_ratio_sales.get(self.zcl_thermal_parameters.get('zcl'))
-
-        const = self._resources_data['cooling_adoption']['adoption_coefficients'].to_dict().get('const')
-
-        # ==============================================================================
-        # >>> 版本 2.2: 修复 Area 维度引入导致的无权重平均偏移 (Weighted Mean Fix) <<<
-        # ==============================================================================
-        def objective(delta_c):
-            self._cooler_adoption_calibration = (const + delta_c[0]) / const
-            market_share = self.endogenous_market_share_cooler(stock=stock, calibration=False)
-            adoption = (market_share.T * stock).T
-            adoption = adoption.groupby(adoption.columns, axis=1).sum()
-            save_adoption = adoption[adoption.index.get_level_values('Cooling system eol')=='No AC'].sum()
-            modelled_sales = save_adoption.loc[self._resources_data['index']['AC']].sum()
-            
-            return modelled_sales - reference_sales
-
-        # 使用 fsolve 寻找让销量完美匹配的常数偏移量
-        root, info_dict, ier, mess = fsolve(objective, [0.0], full_output=True)
-        
-        if ier != 1:
-            self.logger.warning('Cooler calibration fsolve did not converge perfectly, using best guess.')
-            
-        new_const = const + root[0]
-        self._cooler_adoption_calibration = new_const / const
-        # ==================== 空调基因检测 ====================
-        print(f"空调模块基因检测 (Year: {self.year})")
-        print(f"New Const (AC截距): {new_const}")
-        print(f"================================================\n")
-        # ==============================================================================
-        return
-    # ====================================================================='''
     
 
     def cooler_adoption(self, stock, policies_cooler=[], step=1, store_information=True,):
@@ -5675,9 +5660,12 @@ class AgentBuildings(ThermalBuildings):
             #         ['Heater replacement', 'Cooler adoption', 'Existing', 'Occupancy status', 'Income owner', 'Housing type', 'Wall', 'Floor',
             #         'Roof', 'Windows', 'Heating system', 'Heating system final', 'Cooling system', 'Cooling system adoption'])
             # else:
-            replaced_by.index = replaced_by.index.reorder_levels(
-                ['Heater replacement', 'Existing', 'Occupancy status', 'Income owner', 'Housing type', 'Wall', 'Floor',
-                'Roof', 'Windows', 'Heating system', 'Heating system final'])
+            names_ob = ['Heater replacement', 'Existing', 'Occupancy status', 'Income owner', 'Housing type', 'Wall', 'Floor', 'Roof', 'Windows', 'Heating system', 'Heating system final']
+            
+            if 'Area' in replaced_by.index.names:
+                names_ob.insert(names_ob.index('Housing type') + 1, 'Area')
+                
+            replaced_by.index = replaced_by.index.reorder_levels(names_ob)
 
             # economic of switch to heat-pumps
             _, market_share = self.insulation_replacement(replaced_by, prices, cost_insulation,
@@ -6045,7 +6033,11 @@ class AgentBuildings(ThermalBuildings):
             else:
                 names = ['Heater replacement', 'Existing', 'Occupancy status', 'Income owner', 'Housing type', 'Wall',
                         'Floor', 'Roof', 'Windows', 'Heating system', 'Heating system final']
-                
+
+            # New : add urban/rural split
+            if 'Area' in self._replaced_by.index.names:
+                names.insert(names.index('Housing type') + 1, 'Area')
+
             self._replaced_by.index = self._replaced_by.index.reorder_levels(names)
         
             # self._renovation_store['discount'] = self.add_attribute(self._renovation_store['discount'], ['Cooler adoption','Cooling system','Cooling system adoption'])
@@ -7074,6 +7066,45 @@ class AgentBuildings(ThermalBuildings):
 
             output['Cost-benefits analysis (Billion euro)'] = output['CBA benefits (Billion euro)'] + output['CBA cost (Billion euro)']
 
+        # ==============================================================================
+        # New indicators with Area dimension - to be used in the dashboard
+        # ==============================================================================
+        if 'Area' in self.stock.index.names:
+            # 1. Stock by area (Urban, Rural)
+            stock_area = self.stock.groupby('Area').sum() / 10**6
+            for area, val in stock_area.items():
+                output[f'Stock {area} (Million)'] = val
+
+            # 2. Stock by housing type and area (Single-family Urban 等)
+            stock_ht_area = self.stock.groupby(['Housing type', 'Area']).sum() / 10**6
+            for (ht, area), val in stock_ht_area.items():
+                output[f'Stock {ht} {area} (Million)'] = val
+
+            # 3. Total consumption by area
+            cons_actual = self.consumption_actual(prices, bill_rebate=bill_rebate) * self.stock
+            cons_area = cons_actual.groupby('Area').sum() / 10**9
+            for area, val in cons_area.items():
+                output[f'Consumption {area} (TWh)'] = val
+
+            # 4. Carbon emission by area
+            emi_actual = self.to_emission(cons_actual, inputs['carbon_emission'].loc[self.year, :])
+            emi_area = emi_actual.groupby('Area').sum() / 10**12
+            for area, val in emi_area.items():
+                output[f'Emission {area} (MtCO2)'] = val
+
+            if self.year > self.first_year:
+                # 5. Renovation by area
+                reno_area = self._replaced_by.sum(axis=1).groupby('Area').sum() / 10**3 / step
+                for area, val in reno_area.items():
+                    output[f'Renovation {area} (Thousand households)'] = val
+
+                # 6. Investment by area
+                if 'investment_total' in locals():
+                    inv_area = investment_total.groupby('Area').sum() / 10**9 / step
+                    for area, val in inv_area.items():
+                        output[f'Investment total {area} (Billion euro)'] = val
+        # ==============================================================================
+        
         output = Series(output).rename(self.year)
         stock = stock.rename(self.year)
         return stock, output
