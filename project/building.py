@@ -21,7 +21,6 @@ import sys
 import matplotlib.pyplot as plt
 import pandas as pd
 from pandas import Series, DataFrame, MultiIndex, Index, IndexSlice, concat, to_numeric, unique
-import numpy as np
 from numpy import exp, log, append, array, allclose, asarray, dot
 from numpy.testing import assert_almost_equal
 from scipy.optimize import fsolve
@@ -33,7 +32,6 @@ from project.utils import make_plot, reindex_mi, make_plots, calculate_annuities
     get_size, compare_bar_plot, make_sensitivity_tables, cumulated_plot, find_discount_rate, conditional_expectation, get_json
 from project.utils import make_hist, reverse_dict, select, make_grouped_scatterplots, calculate_average, make_scatter_plot, add_no_renovation, get_pandas
 from project.utils import factor_annuities
-from project.utils import get_climate_path
 
 import project.thermal as thermal
 
@@ -226,53 +224,45 @@ class ThermalBuildings:
         self._income_tenant = self._income.copy()
         self._income_tenant.index.rename('Income tenant', inplace=True)
 
-
-    def _default_output_levels(self, base_levels):
-        """
-        base_levels: list[str] 
-        """
-        levels = list(base_levels)
-
-        if "Area" in self.stock.index.names and "Area" not in levels:
-            if "Existing" in levels:
-                i = levels.index("Existing") + 1
-                levels.insert(i, "Area")
-            else:
-                levels.insert(0, "Area")
-
-        return levels
-    
     def simplified_stock(self, energy_level=False):
-        """Return simplified stock (keeps Area if present)."""
+        """Return simplified stock.
+
+        Parameters
+        ----------
+        energy_level
+
+        Returns
+        -------
+        Series
+            Simplified stock.
+        """
 
         stock = self.stock.fillna(0)
-
         certificate = self.certificate.rename('Performance')
         energy = self.to_energy(stock).rename('Energy')
-
-        # 把 Performance / Energy 加入 index（不会改变原本 level，只是 append）
         stock = concat((stock, certificate, energy), axis=1).set_index(['Performance', 'Energy'], append=True).squeeze()
-
-        # ------- 关键：groupby 的 levels 列表要“动态包含 Area（以及 Existing）” -------
-        base_levels = ['Occupancy status', 'Income owner', 'Income tenant', 'Housing type', 'Heating system']
-        if self.cooling_system_activation:
-            base_levels.append('Cooling system')
-
-        # energy_level 决定是否保留 Energy
         if energy_level:
-            base_levels.append('Energy')
+            if self.cooling_system_activation:
+                stock = stock.groupby(
+                    ['Occupancy status', 'Income owner', 'Income tenant', 'Housing type', 'Heating system',
+                    'Cooling system', 'Energy', 'Performance']).sum()
+            else:
+                stock = stock.groupby(
+                    ['Occupancy status', 'Income owner', 'Income tenant', 'Housing type', 'Heating system',
+                    'Energy', 'Performance']).sum()
 
-        # Performance 总是保留
-        base_levels.append('Performance')
-
-        # 如果 stock.index 里有 Existing / Area，就把它们插回到 groupby levels
-        group_levels = self._default_output_levels(base_levels)
-
-        stock = stock.groupby(group_levels, observed=False).sum()
+        else:
+            if self.cooling_system_activation:
+                stock = stock.groupby(
+                    ['Occupancy status', 'Income owner', 'Income tenant', 'Housing type', 'Heating system',
+                    'Cooling system', 'Performance']).sum()
+            else:
+                stock = stock.groupby(
+                    ['Occupancy status', 'Income owner', 'Income tenant', 'Housing type', 'Heating system',
+                    'Performance']).sum()
 
         stock = stock[stock > 0]
         return stock
-
 
     @staticmethod
     def to_energy(df, level_heater='Heating system'):
@@ -340,41 +330,12 @@ class ThermalBuildings:
         roof = Series(idx.get_level_values('Roof'), index=idx)
         windows = Series(idx.get_level_values('Windows'), index=idx)
 
-            # >>> CHANGED: detect Area and split-call per area
-        use_area = ('Area' in idx.names)
-        area_values = None
-        if use_area:
-            area_values = idx.get_level_values('Area')
-            if len(set(area_values)) <= 1:
-                use_area = False
-        # <<< CHANGED
-        if not use_area:
-            heating_need = thermal.conventional_heating_need(wall, floor, roof, windows, self._ratio_surface.copy(),
+        heating_need = thermal.conventional_heating_need(wall, floor, roof, windows, self._ratio_surface.copy(),
                                                          th_bridging='Medium', vent_types='Ventilation naturelle',
                                                          infiltration='Medium', climate=climate,
                                                          smooth=smooth, freq=freq, hourly_profile=hourly_profile,
                                                          zcl_thermal_parameters=self.zcl_thermal_parameters)
 
-        else:
-            # >>> CHANGED: call per Area, then concat back
-            parts = []
-            for area in pd.Index(area_values).unique():
-                m = (area_values == area)
-
-                hn = thermal.conventional_heating_need(
-                    wall[m], floor[m], roof[m], windows[m], self._ratio_surface.loc[m].copy(),
-                    th_bridging='Medium', vent_types='Ventilation naturelle',
-                    infiltration='Medium', climate=climate,
-                    smooth=smooth, freq=freq, hourly_profile=hourly_profile,
-                    zcl_thermal_parameters=self.zcl_thermal_parameters,
-                    climate_by_area=str(area),   # NEW
-                )
-                parts.append(hn)
-
-            # Series 或 DataFrame 都兼容拼接
-            heating_need = pd.concat(parts, axis=0).reindex(idx)
-            # <<< CHANGED
-        
         if unit == 'kWh/y':
             if isinstance(heating_need, (Series, float, int)):
                 heating_need = heating_need * self.stock * self.surface
@@ -683,42 +644,6 @@ class ThermalBuildings:
                     return consumption.groupby(energy).sum() / 10 ** 9
                 elif agg == 'heater':
                     return consumption.groupby('Heating system').sum() / 10 ** 9
-                
-            #=====================================================================
-            # New branch for daily frequency: calculate daily consumption, then aggregate to year (allows to keep daily variations in heating intensity)
-            if freq == 'day':
-                # 1) daily heating need (DataFrame: index=stock-like, columns=dates)
-                consumption = self.consumption_heating(
-                    freq='day', climate=climate, smooth=smooth,
-                    temp_sink=self._temp_sink
-                )
-
-                # 2) align to stock index
-                consumption = reindex_mi(consumption, self.stock.index)
-
-                # 3) convert to kWh/day (multiply by surface)
-                consumption = (consumption.T * self.surface).T
-
-                # 4) annualize to kWh/year per dwelling
-                consumption = consumption.sum(axis=1)
-
-                if existing is True:
-                    consumption = consumption[consumption.index.get_level_values('Existing')]
-
-                # 5) actual behavior + multiply by stock
-                consumption = self.consumption_actual(
-                    prices, consumption=consumption, bill_rebate=bill_rebate
-                ) * self.stock
-
-                # 6) calibration + aggregation (mirror 'year' branch)
-                if agg == 'all':
-                    consumption = self.apply_calibration(consumption, agg='energy') / 1e9
-                    return consumption.sum()
-                else:
-                    return self.apply_calibration(consumption, agg=agg) / 1e9
-
-
-            #=====================================================================
 
         if standard is False:
             if freq == 'year':
@@ -736,41 +661,6 @@ class ThermalBuildings:
                     consumption = self.apply_calibration(consumption, agg=agg) / 10 ** 9
 
                 return consumption
-
-            #=====================================================================
-            # New branch for daily frequency: calculate daily actual consumption, then aggregate to year (allows to keep daily variations in heating intensity)
-            if freq == 'day':
-                # 1) daily heating need (DataFrame: index=stock-like, columns=dates)
-                consumption = self.consumption_heating(
-                    freq='day', climate=climate, smooth=smooth,
-                    temp_sink=self._temp_sink
-                )
-
-                # 2) align to stock index
-                consumption = reindex_mi(consumption, self.stock.index)
-
-                # 3) convert to kWh/day (multiply by surface)
-                consumption = (consumption.T * self.surface).T
-
-                # 4) annualize to kWh/year per dwelling
-                consumption = consumption.sum(axis=1)
-
-                if existing is True:
-                    consumption = consumption[consumption.index.get_level_values('Existing')]
-
-                # 5) actual behavior + multiply by stock
-                consumption = self.consumption_actual(
-                    prices, consumption=consumption, bill_rebate=bill_rebate
-                ) * self.stock
-
-                # 6) calibration + aggregation (mirror 'year' branch)
-                if agg == 'all':
-                    consumption = self.apply_calibration(consumption, agg='energy') / 1e9
-                    return consumption.sum()
-                else:
-                    return self.apply_calibration(consumption, agg=agg) / 1e9
-
-            #=====================================================================
 
             if freq == 'hour':
                 consumption = self.consumption_heating(freq=freq, climate=climate, smooth=smooth,
@@ -1062,7 +952,7 @@ class ThermalBuildings:
 
         return temp_optimal
 
-    def store_consumption(self, prices, carbon_content, bill_rebate=0, climate=None):
+    def store_consumption(self, prices, carbon_content, bill_rebate=0):
         """Store energy consumption.
 
 
@@ -1075,13 +965,13 @@ class ThermalBuildings:
         bill_rebate
         """
         output = dict()
-        temp = self.consumption_agg(freq='year', standard=True, existing=True, agg='energy', climate=None)
+        temp = self.consumption_agg(freq='year', standard=True, existing=True, agg='energy')
         temp = temp.reindex(prices.index).fillna(0)
         output.update({'Consumption standard (TWh)': temp.sum()})
         temp.index = temp.index.map(lambda x: 'Consumption standard {} (TWh)'.format(x))
         output.update(temp)
 
-        temp = self.consumption_agg(prices=prices, freq='year', standard=False, climate=climate, smooth=False,
+        temp = self.consumption_agg(prices=prices, freq='year', standard=False, climate=None, smooth=False,
                                     existing=True, agg='energy', bill_rebate=bill_rebate)
         temp = temp.reindex(prices.index).fillna(0)
         output.update({'Consumption (TWh)': temp.sum()})
@@ -2199,7 +2089,9 @@ class AgentBuildings(ThermalBuildings):
 
         def calibration_heater(_utility, _calib_heater, _utility_shock, _flow_replace):
 
-            def calibration(x, _ms, _utility_ini, _flow, _idx, _ref, _u_shock, _target,
+            # ============================================================================
+            # Old version
+            '''def calibration(x, _ms, _utility_ini, _flow, _idx, _ref, _u_shock, _target,
                             _option='price_elasticity'):
 
                 if _option is not None:
@@ -2239,7 +2131,68 @@ class AgentBuildings(ThermalBuildings):
                 else:
                     _rslt = append(0, _rslt)
 
+                return _rslt'''
+            # ============================================================================
+            # New version with floating reference and forced alignment for constant
+            def calibration(x, _ms, _utility_ini, _flow, _idx, _ref, _u_shock, _target,
+                            _option='price_elasticity'):
+
+                if _option is not None:
+                    _scale = abs(x[0])
+                else:
+                    _scale = 1
+
+                cst = pd.Series(x[1:], index=_idx)
+                cst = concat((cst, Series(0, index=_ref)))
+
+                cst = cst.unstack('Heating system final')
+                
+                # ==============================================================================
+                # >>> 修复点 1: 强制广播对齐。防止 Area 维度导致的 Pandas 隐性 Index 错位 <<<
+                # ==============================================================================
+                from project.utils import reindex_mi
+                cst_aligned = reindex_mi(cst, _utility_ini.index)
+                
+                _u = _utility_ini * _scale + cst_aligned
+                # ==============================================================================
+
+                _market_share = (exp(_u).T / exp(_u).sum(axis=1)).T
+                _agg = (_market_share.T * _flow).T.groupby(cst.index.names).sum()
+                _market_share_agg = (_agg.T / _agg.sum(axis=1)).T
+                _market_share_agg = _market_share_agg.stack()
+                _market_share_agg = _market_share_agg[_market_share_agg > 0]
+
+                _rslt = _market_share_agg - _ms
+                _rslt.drop(_ref, inplace=True)
+                _rslt = _rslt.loc[_idx].to_numpy()
+
+                if _option == 'shock':
+                    _temp = _u + _u_shock * _scale
+                    _market_share = (exp(_temp).T / exp(_temp).sum(axis=1)).T
+                    _agg = (_market_share.T * _flow).T
+                    heat_pump = _agg.loc[:, 'Electricity-Heat pump water'].sum() / _flow.sum()
+                    _rslt = append(heat_pump - _target, _rslt)
+
+                elif _option == 'price_elasticity':
+                    heater_ref = 'Electricity-Heat pump water'
+                    # ==============================================================================
+                    # >>> 修复点 2: 废除硬编码 .iloc[0]，改用全局真实的加权平均成本 <<<
+                    # ==============================================================================
+                    avg_cost_ref = (_cost_heater.loc[:, heater_ref] * _flow).sum() / _flow.sum()
+                    
+                    _price_elasticity = self.preferences_heater['cost'] * _scale * avg_cost_ref / 1000 * (1 - _market_share.loc[:, heater_ref])
+                    # ==============================================================================
+                    
+                    _price_elasticity_average = (_flow * _price_elasticity).sum() / _flow.sum()
+                    _rslt = append(_price_elasticity_average - _target, _rslt)
+
+                else:
+                    _rslt = append(0, _rslt)
+
                 return _rslt
+            # ============================================================================
+
+
 
             # target
             _ms_heater = _calib_heater['ms_heater']
@@ -2357,6 +2310,15 @@ class AgentBuildings(ThermalBuildings):
                 utility_inertia.index.get_level_values('Heating system') == hs, hs] = self.preferences_heater['status_quo_bias']
 
         utility = utility_inertia + utility_cost + utility_bill_saving + utility_subsidies
+        # ==================== 诊断 NaN 幽灵 ====================
+        if utility.isna().any().any():
+            print(f"\n--- 发现隐形 NaN 错位! Year: {self.year} ---")
+            print(f"Cost NaNs: {utility_cost.isna().sum().sum()}")
+            print(f"Bill NaNs: {utility_bill_saving.isna().sum().sum()}")
+            print(f"Subs NaNs: {utility_subsidies.isna().sum().sum()}")
+            print(f"Inertia NaNs: {utility_inertia.isna().sum().sum()}")
+            print("------------------------------------------\n")
+        # =======================================================
 
         if _cost_financing is not None:
             _cost_financing = _cost_financing.loc[index, :]
@@ -3090,50 +3052,18 @@ class AgentBuildings(ThermalBuildings):
     def endogenous_market_share_cooler(self, stock, calibration=False):
         year = self.year
         climate_model = self.climate_model
-#===============================================================================================
-# Original code for cdd26 deciles path :
-#=================================================================================================   
-#        if self.zcl_thermal_parameters.get('activated'):
-#            zcl = self.zcl_thermal_parameters.get('zcl')
-#            cdd26_deciles_path = os.path.join('project','input','climatic','rolled_cdd26_deciles_{}_zcl{}.csv'.format(climate_model,zcl))
-#        else:
-#            cdd26_deciles_path = os.path.join('project','input','climatic','rolled_cdd26_deciles_{}.csv'.format(climate_model))
-#        cdd26_deciles = get_pandas(cdd26_deciles_path)[str(year)]
-#
-#        ltcdd26_deciles_path = os.path.join('project','input','climatic','rolled_lt20_cdd26_deciles_{}.csv'.format(climate_model))
-#        ltcdd26_deciles = get_pandas(ltcdd26_deciles_path)[str(year)]
-
-#===============================================================================================
-# New code for cdd26 deciles path :
-#=================================================================================================
-        # zone climatique
-        if self.zcl_thermal_parameters.get("activated"):
-            zcl = self.zcl_thermal_parameters.get("zcl")
+        
+        if self.zcl_thermal_parameters.get('activated'):
+            zcl = self.zcl_thermal_parameters.get('zcl')
+            cdd26_deciles_path = os.path.join('project','input','climatic','rolled_cdd26_deciles_{}_zcl{}.csv'.format(climate_model,zcl))
+            ltcdd26_deciles_path = os.path.join('project','input','climatic','rolled_lt20_cdd26_deciles_{}_zcl{}.csv'.format(climate_model,zcl))
         else:
-            zcl = "FR"
+            cdd26_deciles_path = os.path.join('project','input','climatic','rolled_cdd26_deciles_{}.csv'.format(climate_model))
+            ltcdd26_deciles_path = os.path.join('project','input','climatic','rolled_lt20_cdd26_deciles_{}.csv'.format(climate_model))
+        cdd26_deciles = get_pandas(cdd26_deciles_path)[str(year)]
 
-        '''area_key = "all"
-
-        cdd26_path = get_climate_path(
-            kind="cdd26",
-            zcl=zcl,
-            area=area_key,
-            sim_name=climate_model,
-            suffix="WPOP",
-        )
-
-        lt20_path = get_climate_path(
-            kind="lt20_cdd26",
-            zcl=zcl,
-            area=area_key,
-            sim_name=climate_model,
-            suffix="WPOP",
-        )
-
-        cdd26_deciles = get_pandas(cdd26_path)[str(year)]
-        ltcdd26_deciles = get_pandas(lt20_path)[str(year)]
-#===============================================================================================
-
+        # ltcdd26_deciles_path = os.path.join('project','input','climatic','rolled_lt20_cdd26_deciles_{}.csv'.format(climate_model))
+        ltcdd26_deciles = get_pandas(ltcdd26_deciles_path)[str(year)]
 
         index = stock.index
         market_share = Series(False, index=index, dtype='float').to_frame().dot(Series(True, index=self._resources_data['index']['Cooling system']).to_frame().T)
@@ -3228,217 +3158,16 @@ class AgentBuildings(ThermalBuildings):
         idx_hpa = market_share.index.get_level_values('Heating system final')=='Electricity-Heat pump air'
         market_share.loc[idx_hpa, 'Electricity-Heat pump air'] = 1.
         market_share.loc[idx_hpa, 'Electricity-Portable unit'] = 0.
-        market_share.loc[idx_hpa, 'No AC'] = 0.'''
-
-
-        # ===============================================================================================
-        # >>> CHANGED: compute per Area (Urban/Rural) with area-specific decile files, then concat back
-        # ===============================================================================================
-
-        def _compute_one(stock_sub, cdd26_deciles, ltcdd26_deciles):
-            """Run EXACT same equations as original code, but on a subset stock_sub."""
-            index = stock_sub.index
-
-            market_share = (
-                Series(False, index=index, dtype='float')
-                .to_frame()
-                .dot(Series(True, index=self._resources_data['index']['Cooling system']).to_frame().T)
-            )
-
-            ms_index = market_share.index
-            ms_cols = market_share.columns
-            ms_len = len(market_share)
-
-            # market share reformat for computation
-            market_share = market_share.reset_index()
-            market_share['const'] = [1] * len(market_share)
-            market_share['owner'] = (market_share['Occupancy status'] == 'Owner-occupied').astype(float)
-            market_share['multifamily'] = (market_share['Housing type'] == 'Multi-family').astype(float)
-            market_share['retrofit'] = (market_share['Heating system'] != market_share['Heating system final']).astype(float)
-            market_share['income'] = market_share['Income tenant'].map(self.income.to_dict().get)
-            market_share['cdd26'] = [0] * len(market_share)
-            market_share['lt20_cdd26'] = [0] * len(market_share)
-
-            # computation of first stage : No AC -> AC
-            logit_ac_dict = self._resources_data['cooling_adoption']['adoption_coefficients'].to_dict()
-
-            # calibration of const parameter :
-            if not calibration:
-                logit_ac_dict['const'] = logit_ac_dict['const'] * self._cooler_adoption_calibration
-
-            coeffs_vars = list(logit_ac_dict.keys())
-            coeffs_vals = asarray(list(logit_ac_dict.values()))
-
-            p_ac_list = asarray([0] * ms_len)
-
-            data_array = concat([market_share[coeffs_vars]] * 10, ignore_index=True)
-            for idx in range(10):
-                data_array.loc[idx * ms_len:(idx + 1) * ms_len - 1, 'cdd26'] = asarray([cdd26_deciles.iloc[idx]] * ms_len)
-                # hypothesis : cdd long term and cdd are distributed the same way over the territory
-                data_array.loc[idx * ms_len:(idx + 1) * ms_len - 1, 'lt20_cdd26'] = [ltcdd26_deciles.iloc[idx]] * ms_len
-
-            p_ac_array = exp(dot(data_array, coeffs_vals)) / (1 + exp(dot(data_array, coeffs_vals)))
-            p_ac_calibration = exp(dot(data_array, coeffs_vals))  # used only if calibration=True
-
-            for idx in range(10):
-                p_ac_list = p_ac_list + p_ac_array[idx * ms_len:(idx + 1) * ms_len]
-            p_ac_list = p_ac_list / 10
-
-            # add price elasticity
-            ac_cost = self._cooling_price_informations.get('ac_cost').loc[year]
-            ac_subsidies = self._cooling_price_informations.get('subsidies').loc[year]
-            ac_tax_rate = self._cooling_price_informations.get('tax_rate').loc[year]
-            ac_price = (ac_cost - ac_subsidies) * (1 + ac_tax_rate)
-
-            ac_init_cost = self._cooling_price_informations.get('ac_cost').loc[self.first_year]
-            ac_init_subsidies = self._cooling_price_informations.get('subsidies').loc[self.first_year]
-            ac_init_tax_rate = self._cooling_price_informations.get('tax_rate').loc[self.first_year]
-            ac_init_price = (ac_init_cost - ac_init_subsidies) * (1 + ac_init_tax_rate)
-
-            ac_elasticity = self._cooling_price_informations.get('price_elasticity')
-            p_ac_list = (1 + (ac_elasticity * (ac_price - ac_init_price) / ac_init_price)) * p_ac_list
-
-            # verification of lower and upper limits
-            p_ac_list[p_ac_list < 0] = 0.
-            p_ac_list[p_ac_list > 1] = 1.
-
-            market_share['Electricity-AC'] = p_ac_list
-
-            # computation of second stage : AC -> split
-            logit_split_dict = self._resources_data['cooling_adoption']['ms_coefficients'].to_dict()
-            coeffs_vars = list(logit_split_dict.keys())
-            coeffs_vals = asarray(list(logit_split_dict.values()))
-
-            p_ac_split_list = asarray([0] * ms_len)
-            data_array = concat([market_share[coeffs_vars]] * 10, ignore_index=True)
-            for idx in range(10):
-                data_array.loc[idx * ms_len:(idx + 1) * ms_len - 1, 'lt20_cdd26'] = [ltcdd26_deciles.iloc[idx]] * ms_len
-
-            p_ac_split_array = exp(dot(data_array, coeffs_vals)) / (1 + exp(dot(data_array, coeffs_vals)))
-
-            for idx in range(10):
-                p_ac_split_list = p_ac_split_list + p_ac_split_array[idx * ms_len:(idx + 1) * ms_len]
-            p_ac_split_list = p_ac_split_list / 10
-
-            market_share['Electricity-AC split'] = p_ac_split_list
-
-            # complete market share based on computed probabilities
-            for ac_syst in self._resources_data['index']['Cooling system']:
-                idx = market_share['Cooling system eol'] == ac_syst
-                if ac_syst != 'No AC':
-                    market_share.loc[idx, ac_syst] = 1.
-                else:
-                    market_share.loc[idx, 'Electricity-Heat pump air'] = market_share.loc[idx, 'Electricity-AC'] * market_share.loc[idx, 'Electricity-AC split']
-                    market_share.loc[idx, 'Electricity-Portable unit'] = market_share.loc[idx, 'Electricity-AC'] * (1 - market_share.loc[idx, 'Electricity-AC split'])
-                    market_share.loc[idx, 'No AC'] = (1 - market_share.loc[idx, 'Electricity-AC'])
-
-            market_share = market_share.set_index(ms_index)
-            market_share = market_share[ms_cols]
-
-            # heat pump air as heater final implies AC heat pump air
-            idx_hpa = market_share.index.get_level_values('Heating system final') == 'Electricity-Heat pump air'
-            market_share.loc[idx_hpa, 'Electricity-Heat pump air'] = 1.
-            market_share.loc[idx_hpa, 'Electricity-Portable unit'] = 0.
-            market_share.loc[idx_hpa, 'No AC'] = 0.
-
-            return market_share, p_ac_calibration
-
-        # --- group by Area (if activated) or fallback to all ---
-        idx = stock.index
-
-        # >>> MOD 0: read activation from config passed via zcl_thermal_parameters
-        cfg = (self.zcl_thermal_parameters.get("config") or {})
-        ur_cfg = (cfg.get("urban_rural") or {})
-        ur_activated = bool(ur_cfg.get("activated", False))
-        area_level = ur_cfg.get("level_name", "Area")  # default "Area"
-
-        ms_parts = []
-        calib_parts = []  # only used if calibration=True
-
-        # >>> MOD 1: decide areas_in_order
-        if not ur_activated:
-            # forced all
-            areas_in_order = ["all"]
-            # optional warning if Area exists
-            if area_level in idx.names:
-                self.logger.warning(
-                    f"urban_rural.activated=False but stock has '{area_level}' level. "
-                    "Will ignore it and use area='all' for climate."
-                )
-        else:
-            # must have Area level
-            if area_level not in idx.names:
-                raise ValueError(
-                    f"urban_rural.activated=True but stock index has no '{area_level}' level; "
-                    f"available levels={list(idx.names)}"
-                )
-
-            areas_in_order = list(pd.Index(idx.get_level_values(area_level)).unique())
-
-            # >>> MOD 2: validate values are Urban/Rural (case-insensitive)
-            areas_norm = [str(a).strip().lower() for a in areas_in_order]
-            allowed = {"urban", "rural"}
-            bad = sorted({a for a in areas_norm if a not in allowed})
-            if bad:
-                raise ValueError(
-                    f"Unexpected Area values (need Urban/Rural). Got={sorted(set(areas_in_order))} "
-                    f"(normalized bad={bad})"
-                )
-
-        # >>> MOD 3: loop (for all -> no xs)
-        for area_key in areas_in_order:
-            if area_key == "all":
-                stock_a = stock
-            else:
-                stock_a = stock.xs(area_key, level=area_level, drop_level=False)
-
-            cdd26_path = get_climate_path(
-                kind="cdd26",
-                zcl=zcl,
-                area=str(area_key).lower(),   # >>> MOD 4: force lower case to match filenames
-                sim_name=climate_model,
-                suffix="WPOP",
-            )
-            lt20_path = get_climate_path(
-                kind="lt20_cdd26",
-                zcl=zcl,
-                area=str(area_key).lower(),   # >>> MOD 4: force lower case to match filenames
-                sim_name=climate_model,
-                suffix="WPOP",
-            )
-
-            cdd26_deciles = get_pandas(cdd26_path)[str(year)]
-            ltcdd26_deciles = get_pandas(lt20_path)[str(year)]
-
-            ms_a, calib_a = _compute_one(stock_a, cdd26_deciles, ltcdd26_deciles)
-            ms_parts.append(ms_a)
-
-            if calibration:
-                calib_parts.append(np.asarray(calib_a))
-
-            # ===== DEBUG (temporary) =====
-            self.logger.info(
-                f"[CDD26 DEBUG] area={area_key} "
-                f"n_agents={len(stock_a)} "
-                f"cdd26_file={os.path.basename(cdd26_path)} "
-                f"cdd26_head={cdd26_deciles.iloc[:2].to_list()}"
-            )
-            # ===== DEBUG =====
-
-        # >>> MOD 5: reindex back to original stock order
-        market_share = concat(ms_parts, axis=0).reindex(idx)
+        market_share.loc[idx_hpa, 'No AC'] = 0.
 
         if calibration:
-            p_ac_calibration = np.concatenate(calib_parts, axis=0)
             return market_share, p_ac_calibration
 
         return market_share
+    
 
-
-        # ===============================================================================================
-        # <<< CHANGED
-        # ===============================================================================================
-
+    # =====================================================================
+    # Old version: unweighted mean() calibration
     def cooler_sales_calibration(self,stock):
         market_share,exp_logit = self.endogenous_market_share_cooler(stock=stock,calibration=True)
 
@@ -3458,9 +3187,64 @@ class AgentBuildings(ThermalBuildings):
 
         const = self._resources_data['cooling_adoption']['adoption_coefficients'].to_dict().get('const')
         new_const = const - log((modelled_sales/reference_sales-(exp_logit)/(1+exp_logit))*(1+exp_logit)).mean()
-
+        # ==================== 空调基因检测 ====================
+        print(f"空调模块基因检测 (Year: {self.year})")
+        print(f"New Const (AC截距): {new_const}")
+        print(f"================================================\n")
+        # ==============================================================================
         self._cooler_adoption_calibration = new_const/const
-        return 
+        return
+        '''
+    # =====================================================================
+    # New version: calibration with weighted mean() to better fit sales distribution across urban/rural
+    def cooler_sales_calibration(self, stock):
+        import numpy as np # 确保引入 numpy
+        
+        market_share,exp_logit = self.endogenous_market_share_cooler(stock=stock,calibration=True)
+
+        adoption = (market_share.T * stock).T
+        adoption = adoption.groupby(adoption.columns, axis=1).sum()
+        adoption.columns.names = ['Cooling system adoption']
+
+        save_adoption = adoption[adoption.index.get_level_values('Cooling system eol')=='No AC'].sum()
+        modelled_sales = save_adoption.loc[self._resources_data['index']['AC']].sum()
+        reference_sales = self._resources_data['cooling_adoption']['reference_sales'].loc[2017].sum()
+
+        if self.zcl_thermal_parameters.get('activated'):
+            # distribution of sales across zcl8 = init distribution of ac (all types) across zcl in init stock
+            dict_zcl_ratio_sales = {'H1a': 0.22, 'H1b': 0.08, 'H1c': 0.14, 'H2a': 0.04, 'H2b': 0.1, 'H2c': 0.11, 'H2d': 0.05, 'H3': 0.27}
+            reference_sales = reference_sales * dict_zcl_ratio_sales.get(self.zcl_thermal_parameters.get('zcl'))
+
+        const = self._resources_data['cooling_adoption']['adoption_coefficients'].to_dict().get('const')
+
+        # ==============================================================================
+        # >>> 版本 2.2: 修复 Area 维度引入导致的无权重平均偏移 (Weighted Mean Fix) <<<
+        # ==============================================================================
+        def objective(delta_c):
+            self._cooler_adoption_calibration = (const + delta_c[0]) / const
+            market_share = self.endogenous_market_share_cooler(stock=stock, calibration=False)
+            adoption = (market_share.T * stock).T
+            adoption = adoption.groupby(adoption.columns, axis=1).sum()
+            save_adoption = adoption[adoption.index.get_level_values('Cooling system eol')=='No AC'].sum()
+            modelled_sales = save_adoption.loc[self._resources_data['index']['AC']].sum()
+            
+            return modelled_sales - reference_sales
+
+        # 使用 fsolve 寻找让销量完美匹配的常数偏移量
+        root, info_dict, ier, mess = fsolve(objective, [0.0], full_output=True)
+        
+        if ier != 1:
+            self.logger.warning('Cooler calibration fsolve did not converge perfectly, using best guess.')
+            
+        new_const = const + root[0]
+        self._cooler_adoption_calibration = new_const / const
+        # ==================== 空调基因检测 ====================
+        print(f"空调模块基因检测 (Year: {self.year})")
+        print(f"New Const (AC截距): {new_const}")
+        print(f"================================================\n")
+        # ==============================================================================
+        return
+    # ====================================================================='''
     
 
     def cooler_adoption(self, stock, policies_cooler=[], step=1, store_information=True,):
@@ -4513,18 +4297,6 @@ class AgentBuildings(ThermalBuildings):
 
             return _market_share, _renovation_rate, _unobserved_value, expected_utility
 
-        #========================================================
-        # Debug to be removed
-        import numpy as np
-        print("[DIAG] stock.index.names =", stock.index.names)
-        print("[DIAG] bill_saved.index.names =", bill_saved.index.names)
-        print("[DIAG] bill_saved shape =", bill_saved.shape)
-
-        # 关键：对齐到 stock 后再看 NaN
-        bill_saved_aligned = reindex_mi(bill_saved, stock.index)  # 你项目里已经在别处用过 reindex_mi
-        print("[DIAG] bill_saved_aligned nan count =", np.isnan(bill_saved_aligned.to_numpy()).sum())
-        #========================================================
-
         def calibration_renovation(_stock, _cost_total, _bill_saved, _subsidies_total, _calib_renovation,
                                    _cost_financing=None, _credit_constraint=None, _frequency_insulation=1):
 
@@ -4599,139 +4371,17 @@ class AgentBuildings(ThermalBuildings):
             option = _calib_renovation['scale']['option']
             target = _calib_renovation['scale']['target']
 
-            # --- Calibration phase: DO NOT apply credit constraint ---
-            # keep the original for later simulation (apply_endogenous_renovation)
-            cc_sim = _credit_constraint
+            _, utility_intensive, utility_bill_saving = to_market_share(_bill_saved, _subsidies_total, _cost_total,
+                                                                        _cost_financing=_cost_financing,
+                                                                        _credit_constraint=_credit_constraint,
+                                                                        full_output=True,
+                                                                        )
 
-            # during calibration: force NO credit constraint
-            cc_calib = None
-
-            _, utility_intensive, utility_bill_saving = to_market_share(
-                _bill_saved, _subsidies_total, _cost_total,
-                _cost_financing=_cost_financing,
-                _credit_constraint=cc_calib,   # IMPORTANT: None here
-                full_output=True,
-            )
-
-            # IMPORTANT: also skip the post-multiplication during calibration
-            if cc_calib is not None:
-                cc = cc_calib.astype(float).replace(0, float("nan"))
-                utility_intensive = utility_intensive * cc
-                utility_intensive.dropna(how="all", inplace=True)
-
-            #=========================================================
-            # Debug to be removed
-            # ====================== DIAG: locate NaNs source (after to_market_share) ======================
-            import numpy as np
-            import pandas as pd
-
-            def _as_df(x):
-                return x if isinstance(x, pd.DataFrame) else None
-
-            def _nan_report(name, obj):
-                if isinstance(obj, pd.DataFrame):
-                    arr = obj.to_numpy()
-                    nan = np.isnan(arr).sum()
-                    inf = np.isinf(arr).sum()
-                    print(f"[DIAG] {name}: shape={obj.shape}, nan={int(nan)}, inf={int(inf)}, "
-                        f"min={np.nanmin(arr)}, max={np.nanmax(arr)}")
-                    return
-                if isinstance(obj, pd.Series):
-                    arr = obj.to_numpy()
-                    nan = np.isnan(arr).sum()
-                    inf = np.isinf(arr).sum()
-                    print(f"[DIAG] {name}: shape={obj.shape}, nan={int(nan)}, inf={int(inf)}, "
-                        f"min={np.nanmin(arr)}, max={np.nanmax(arr)}")
-                    return
-                arr = np.asarray(obj)
-                if np.issubdtype(arr.dtype, np.number):
-                    nan = np.isnan(arr).sum()
-                    inf = np.isinf(arr).sum()
-                    print(f"[DIAG] {name}: shape={arr.shape}, nan={int(nan)}, inf={int(inf)}, "
-                        f"min={np.nanmin(arr)}, max={np.nanmax(arr)}")
-                else:
-                    print(f"[DIAG] {name}: shape={arr.shape}, dtype={arr.dtype}")
-
-            # 1) 先看输入是否本身就有 NaN/inf（尤其是那 9 个 option 列）
-            _nan_report("_bill_saved", _bill_saved)
-            _nan_report("_subsidies_total", _subsidies_total)
-            _nan_report("_cost_total", _cost_total)
-            if _cost_financing is not None:
-                _nan_report("_cost_financing", _cost_financing)
-
-            # 加在 _cost_financing report 附近
             if _credit_constraint is not None:
-                _nan_report("_credit_constraint", _credit_constraint)
-
-
-            # 2) 再看 to_market_share 的输出
-            _nan_report("utility_bill_saving", utility_bill_saving)
-            _nan_report("utility_intensive (raw from to_market_share)", utility_intensive)
-            if isinstance(utility_intensive, pd.DataFrame):
-                row_any_finite = np.isfinite(utility_intensive.to_numpy()).any(axis=1)
-                print("[DIAG] rows with all -inf:", int((~row_any_finite).sum()))
-
-            # 3) 如果 utility_intensive 是 DF：打印 NaN 的列名（也就是具体 renovation option）
-            if isinstance(utility_intensive, pd.DataFrame):
-                u = utility_intensive
-                u_arr = u.to_numpy()
-                nan_mask = np.isnan(u_arr)
-                nan_n = int(nan_mask.sum())
-                print(f"[DIAG] utility_intensive nan count = {nan_n} / {u_arr.size}")
-                if nan_n > 0:
-                    nan_cols = np.where(nan_mask.any(axis=0))[0]
-                    nan_rows = np.where(nan_mask.any(axis=1))[0]
-                    print(f"[DIAG] nan cols count={len(nan_cols)}; first10 idx={nan_cols[:10]}")
-                    print("[DIAG] nan cols names sample:", list(u.columns[nan_cols[:10]]))
-
-                    # 4) 对应到输入三张表：看看是不是某些 option 列在 bill_saved / subsidy / cost 上出现异常（0/负/NaN）
-                    #    这里只看 NaN option 列，且只看 NaN 行对应的 segment（最能抓到是哪张表先坏）
-                    cols = u.columns[nan_cols]
-                    rows = u.index[nan_rows]
-                    # 加在 nan_rows/nan_cols 切片附近
-                    if _credit_constraint is not None and isinstance(utility_intensive, pd.DataFrame):
-                        cc2 = _credit_constraint.reindex(index=utility_intensive.index, columns=utility_intensive.columns)
-                        sub = cc2.loc[rows, cols]
-                        arr = sub.to_numpy()
-                        print(f"[DIAG] _credit_constraint on (nan_rows,nan_cols): "
-                            f"zeros={int((arr==0).sum())}, nan={int(np.isnan(arr).sum())}, min={np.nanmin(arr)}, max={np.nanmax(arr)}")
-
-
-                    def _slice_report(name, df):
-                        if not isinstance(df, pd.DataFrame):
-                            return
-                        # 对齐到 u 的 index/columns 再切片
-                        df2 = df.reindex(index=u.index, columns=u.columns)
-                        sub = df2.loc[rows, cols]
-                        arr = sub.to_numpy()
-                        print(f"[DIAG] {name} on (nan_rows,nan_cols): shape={sub.shape}, "
-                            f"nan={int(np.isnan(arr).sum())}, inf={int(np.isinf(arr).sum())}, "
-                            f"min={np.nanmin(arr)}, max={np.nanmax(arr)}")
-                        # 额外：看是否存在 <=0（很多 log/ratio 会死在这里）
-                        if np.issubdtype(arr.dtype, np.number):
-                            print(f"[DIAG] {name} <=0 count on (nan_rows,nan_cols) = {int((arr <= 0).sum())}")
-
-                    _slice_report("_bill_saved", _bill_saved)
-                    _slice_report("_subsidies_total", _subsidies_total)
-                    _slice_report("_cost_total", _cost_total)
-                    if _cost_financing is not None:
-                        _slice_report("_cost_financing", _cost_financing)
-
-                    # 5) 顺便把 NaN rows 的 index 前几条打印出来（你之前做过，这里保留）
-                    print("[DIAG] nan rows index sample:", list(u.index[nan_rows[:10]]))
-            # ====================== END DIAG ==============================================================
-
-
-            #==========================================================
-            # Original code for credit constraint, keep after diag
-            # if _credit_constraint is not None:
-            #    _credit_constraint = _credit_constraint.astype(float)
-            #    _credit_constraint = _credit_constraint.replace(0, float('nan'))
-            #    utility_intensive *= _credit_constraint
-            #    utility_intensive.dropna(how='all', inplace=True)
-            #=========================================================
-        
-
+                _credit_constraint = _credit_constraint.astype(float)
+                _credit_constraint = _credit_constraint.replace(0, float('nan'))
+                utility_intensive *= _credit_constraint
+                utility_intensive.dropna(how='all', inplace=True)
 
             # initialization
             ref = MultiIndex.from_tuples([(False, False, True, False)], names=['Wall', 'Floor', 'Roof', 'Windows'])
@@ -4746,152 +4396,14 @@ class AgentBuildings(ThermalBuildings):
             constant_renovation = Series(constant_renovation, index=renovation_rate_ini.index)
             constant_renovation = constant_renovation.to_numpy()
 
-            #==========================================================²
-            # Debug to be removed
-            import numpy as np
-
-            # utility_intensive 可能是 numpy，也可能是 pandas；都兼容写法：
-            u = utility_intensive
-            u_arr = u.to_numpy() if hasattr(u, "to_numpy") else np.asarray(u)
-
-            nan_mask = np.isnan(u_arr)
-            nan_n = int(nan_mask.sum())
-
-            print(f"[DIAG] utility_intensive nan count = {nan_n} / {u_arr.size}")
-
-            if nan_n > 0:
-                # 哪些列出现 NaN（列通常对应不同 insulation option）
-                nan_cols = np.where(nan_mask.any(axis=0))[0]
-                print(f"[DIAG] utility_intensive nan cols (first 30) = {nan_cols[:30]}, total={len(nan_cols)}")
-
-                # 哪些行出现 NaN（行通常对应 stock segment）
-                nan_rows = np.where(nan_mask.any(axis=1))[0]
-                print(f"[DIAG] utility_intensive nan rows (first 30) = {nan_rows[:30]}, total={len(nan_rows)}")
-
-                # 看看 NaN 行的 stock 是否为 0（如果 stock=0，可以安全删掉这类行）
-                s_arr = _stock.to_numpy() if hasattr(_stock, "to_numpy") else np.asarray(_stock)
-                print(f"[DIAG] stock on nan_rows: min={s_arr[nan_rows].min()}, max={s_arr[nan_rows].max()}, mean={s_arr[nan_rows].mean()}")
-
-                # 如果 utility_intensive 是 pandas，顺便把对应 index/columns 打出来（最有用）
-                if hasattr(u, "index") and hasattr(u, "columns"):
-                    print("[DIAG] utility_intensive nan rows index sample:", list(u.index[nan_rows[:10]]))
-                    print("[DIAG] utility_intensive nan cols names sample:", list(u.columns[nan_cols[:10]]))
-            #==============================================================================
-
-
             x0 = append(constant_insulation_intensive, constant_renovation)
             x0 = append(x0, 1)
+            root, info_dict, ier, mess = fsolve(calibration, x0, args=(
+                _stock, utility_intensive, ms_insulation_ini, renovation_rate_ini,
+                target, ref, _frequency_insulation, option), full_output=True)
 
-            #==============================================================================
-            # Debug to be removed
-            # ===== DIAG before fsolve (Renovation calibration) =====
-            import numpy as np
-            import pandas as pd
-
-            def _diag_array(name, obj):
-                try:
-                    if isinstance(obj, (pd.Series, pd.DataFrame)):
-                        v = obj.to_numpy().ravel()
-                    else:
-                        v = np.asarray(obj).ravel()
-                    n = v.size
-                    n_nan = int(np.isnan(v).sum()) if np.issubdtype(v.dtype, np.number) else 0
-                    n_inf = int(np.isinf(v).sum()) if np.issubdtype(v.dtype, np.number) else 0
-                    v2 = v[np.isfinite(v)] if np.issubdtype(v.dtype, np.number) else v
-                    if v2.size == 0:
-                        print(f"{tag}[DIAG]  {name}: size={n}, finite=0, nan={n_nan}, inf={n_inf}")
-                        return
-                    if np.issubdtype(v2.dtype, np.number):
-                        print(f"{tag}[DIAG] {name}: size={n}, finite={v2.size}, nan={n_nan}, inf={n_inf}, "
-                            f"min={float(v2.min())}, max={float(v2.max())}, mean={float(v2.mean())}")
-                    else:
-                        print(f"{tag}[DIAG] {name}: size={n}, finite={v2.size}, nan={n_nan}, inf={n_inf}")
-                except Exception as e:
-                    print(f"{tag}[DIAG] {name}: diag failed ({e})")
-            tag = ""
-            try:
-                tag = f"[{option}] "
-            except Exception:
-                tag = ""
-
-            print(f"{tag}=== DIAG calibration_renovation BEFORE fsolve ===")
-            _diag_array("_stock", _stock)
-            _diag_array("utility_intensive", utility_intensive)
-            _diag_array("ms_insulation_ini", ms_insulation_ini)
-            _diag_array("renovation_rate_ini", renovation_rate_ini)
-            _diag_array("target", target)
-            _diag_array("_frequency_insulation", _frequency_insulation)
-            _diag_array("_subsidies_total", _subsidies_total)
-            _diag_array("_cost_total", _cost_total)
-            _diag_array("c", c)
-            _diag_array("constant_insulation_intensive", constant_insulation_intensive)
-            _diag_array("constant_renovation", constant_renovation)
-            _diag_array("x0", x0)
-
-            # 额外：快速检查 stock 是否有 0/负数（这对 logit/归一化很致命）
-            if isinstance(_stock, (pd.Series, pd.DataFrame)):
-                s = _stock.to_numpy()
-                print("[DIAG] _stock <= 0 :", int((s <= 0).sum()))
-            # ===== END DIAG ======================================================
-
-            from numpy.random import default_rng
-            rng = default_rng(0)
-
-            best = None
-            best_maxabs = np.inf
-
-            for k in range(6):
-                if k == 0:
-                    x_start = x0
-                else:
-                    # 对初值做小扰动，尤其是 scale
-                    jitter = rng.normal(0, 0.05, size=x0.size)
-                    jitter[-1] = rng.normal(0, 0.2)  # scale 多扰动一点
-                    x_start = x0 * (1 + jitter)
-
-                root, info_dict, ier, mess = fsolve(calibration, x_start, args=(
-                    _stock, utility_intensive, ms_insulation_ini, renovation_rate_ini,
-                    target, ref, _frequency_insulation, option), full_output=True, maxfev=20000)
-                
-                fvec = np.asarray(info_dict.get("fvec", np.nan))
-                maxabs = float(np.nanmax(np.abs(fvec)))
-
-                if maxabs < best_maxabs:
-                    best = (root, info_dict, ier, mess)
-                    best_maxabs = maxabs
-
-                if ier == 1 and maxabs < 3e-3:
-                    break
-
-            root, info_dict, ier, mess = best
-
-            print(f"[DIAG] fsolve ier={ier}")
-            print(f"[DIAG] fsolve mess={mess}")
-            if "fvec" in info_dict:
-                fvec = info_dict["fvec"]
-                fvec = np.asarray(fvec)
-                print(f"[DIAG] fvec finite={np.isfinite(fvec).sum()}/{fvec.size}, nan={np.isnan(fvec).sum()}, maxabs={np.nanmax(np.abs(fvec))}")
-
-            # if ier != 1:
-            #    raise ValueError("Renovation model did not converge")
-            # --- accept near-solution if residual is small enough ---
-            tol_fvec = 1e-2   # 先用 1e-2；如果你想更严格就 5e-3
-            maxabs = None
-            if "fvec" in info_dict:
-                fvec = np.asarray(info_dict["fvec"])
-                maxabs = float(np.nanmax(np.abs(fvec)))
-
-            print(f"[DIAG] fsolve ier={ier}")
-            print(f"[DIAG] fsolve mess={mess}")
-            if maxabs is not None:
-                print(f"[DIAG] fvec maxabs={maxabs}")
-
-            if (ier != 1) and (maxabs is None or maxabs > tol_fvec):
-                raise ValueError("Renovation model did not converge")
-            else:
-                if ier != 1:
-                    self.logger.warning(f"Renovation calibration accepted with ier={ier} but maxabs={maxabs:.4g} <= {tol_fvec}")
-
+            if ier != 1:
+                raise ValueError('Renovation model did not converge')
 
             constant_insulation_intensive = Series(root[:len(ms_insulation_ini) - 1], index=ms_insulation_ini.index.drop(ref))
             constant_insulation_intensive = concat((constant_insulation_intensive, Series(0, index=ref)))
@@ -4906,12 +4418,12 @@ class AgentBuildings(ThermalBuildings):
             self.apply_scale(scale, gest='insulation')
 
             # results
-            '''_market_share, _renovation_rate, _, _ = apply_endogenous_renovation(_bill_saved, _subsidies_total,
+            _market_share, _renovation_rate, _, _ = apply_endogenous_renovation(_bill_saved, _subsidies_total,
                                                                                 _cost_total,
                                                                                 _stock=_stock,
                                                                                 _cost_financing=_cost_financing,
                                                                                 _frequency_insulation=_frequency_insulation,
-                                                                                _credit_constraint=cc_calib)
+                                                                                _credit_constraint=_credit_constraint)
 
             flow = _renovation_rate * _stock
 
@@ -4942,92 +4454,12 @@ class AgentBuildings(ThermalBuildings):
             if self.path_calibration is not None:
                 details.to_csv(os.path.join(self.path_calibration, 'calibration_market_share_insulation.csv'))
 
-            compare = concat((compare_rate, compare_share), ignore_index=True)'''
-
-            # ===== Recompute using EXACT SAME equations as in calibration() =====
-            _constant_ins = Series(root[:len(ms_insulation_ini) - 1], index=ms_insulation_ini.index.drop(ref))
-            _constant_ins = concat((_constant_ins, Series(0, index=ref)))
-
-            _constant_ren = Series(
-                root[len(ms_insulation_ini) - 1:len(renovation_rate_ini) + len(ms_insulation_ini) - 1],
-                index=renovation_rate_ini.index
-            )
-            _scale = root[-1]
-
-            # utilities here must be the SAME "utilities" passed to fsolve, i.e. utility_intensive from to_market_share
-            _u = (utility_intensive + _constant_ins) * _scale
-            _ms = market_share_func(_u)
-
-            # safer logsumexp if you want (optional but helps)
-            # expected_utility = np.log(np.exp(_u).sum(axis=1))
-            from scipy.special import logsumexp
-            expected_utility = Series(logsumexp(_u.to_numpy(), axis=1), index=_u.index)
-
-            _rate = renovation_func(expected_utility + reindex_mi(_constant_ren, expected_utility.index), _frequency_insulation)
-
-            flow_renovation = _rate * _stock
-            _market_share = _ms
-            _renovation_rate = _rate
-            f_replace = (_ms.T * flow_renovation).T
-
-            # Market share aggregated exactly as in calibration()
-            market_share_agg = (f_replace.sum() / f_replace.sum().sum()).reindex(ms_insulation_ini.index)
-            flow_renovation_agg = flow_renovation.groupby(renovation_rate_ini.index.names).sum()
-            renovation_rate_agg = flow_renovation_agg / _stock.groupby(renovation_rate_ini.index.names).sum()
-
-            # build compare
-            compare_rate = concat((renovation_rate_agg.rename('Calculated'),
-                                   renovation_rate_ini.rename('Observed')), axis=1)
-
-            compare_share = concat((market_share_agg.rename('Calculated'),
-                                    ms_insulation_ini.rename('Observed')), axis=1)
-
             compare = concat((compare_rate, compare_share), ignore_index=True)
-
-
-            import numpy as np
-            import pandas as pd
-
-            calc = compare['Calculated'].to_numpy(dtype=float)
-            obs  = compare['Observed'].to_numpy(dtype=float)
-
-            abs_err = np.abs(calc - obs)
-
-            # 避免 obs=0 导致除零
-            rel_err = np.full_like(abs_err, np.nan)
-            mask = np.abs(obs) > 1e-6
-            rel_err[mask] = abs_err[mask] / np.abs(obs[mask])
-
-            print("[DIAG] compare abs_err: max=", float(np.nanmax(abs_err)), "mean=", float(np.nanmean(abs_err)))
-            print("[DIAG] compare rel_err (obs>1e-6): max=", float(np.nanmax(rel_err)), "mean=", float(np.nanmean(rel_err)))
-
-            # 找 top 10
-            idx = np.argsort(-abs_err)[:10]
-            print("[DIAG] top10 by abs_err:")
-            for i in idx:
-                print(i, "calc=", float(calc[i]), "obs=", float(obs[i]),
-                    "abs=", float(abs_err[i]),
-                    "rel=", (None if not mask[i] else float(rel_err[i])))
-
-            # 如果你想知道这些 i 对应的是 rate 还是 share：
-            print("[DIAG] compare_rate length =", len(compare_rate), "compare_share length =", len(compare_share))
-
-
-            rtol = 1e-2
-            atol = 1e-2   # 关键：给小 share 一个绝对误差容忍度
-
-            ok = np.allclose(compare['Calculated'], compare['Observed'], rtol=rtol, atol=atol)
-
-            if ok:
+            if allclose(compare['Calculated'], compare['Observed'], rtol=10 ** -2):
                 self.logger.debug('Calibration investment decision insulation worked')
             else:
-                # 方便定位：打印最大误差
-                diff = (compare['Calculated'] - compare['Observed']).abs()
-                self.logger.error(f"Calibration check failed: max_abs_diff={diff.max():.6g}")
-                # 也可以把 top 10 输出到 csv
-                # compare.assign(abs_diff=diff).sort_values("abs_diff", ascending=False).head(20).to_csv(...)
-                raise AssertionError('Calibration insulation did not work')
-
+                assert allclose(compare['Calculated'], compare['Observed'],
+                                rtol=10 ** -2), 'Calibration insulation did not work'
 
             if self.path_calibration is not None and self.no_friction is False:
                 # export utility coefficient
@@ -5090,7 +4522,7 @@ class AgentBuildings(ThermalBuildings):
                                                                               (_cost_total + _cost_financing) * sub,
                                                                               _cost_total,
                                                                               _cost_financing=_cost_financing,
-                                                                              _credit_constraint=_credit_constraint)
+                                                                              _credit_constraint=credit_constraint)
                 rslt.update({sub: (_renovation_rate * _stock).sum() / 10 ** 3})
 
             if self.path_ini is not None:
@@ -5111,7 +4543,7 @@ class AgentBuildings(ThermalBuildings):
                 _market_share, _renovation_rate, _, _ = apply_endogenous_renovation(_bill_saved * v, _subsidies_total,
                                                                                  _cost_total, _supply=None,
                                                                                  _cost_financing=_cost_financing,
-                                                                                 _credit_constraint=_credit_constraint)
+                                                                                 _credit_constraint=credit_constraint)
                 f_renovation = _renovation_rate * _stock
                 f_replace = (f_renovation * _market_share.T).T
                 result_bill_saved['Average cost (Thousand euro)'].update(
@@ -5132,7 +4564,7 @@ class AgentBuildings(ThermalBuildings):
                 _market_share, _renovation_rate, _, _ = apply_endogenous_renovation(_bill_saved, _subsidies_total * v,
                                                                                  _cost_total, _supply=None,
                                                                                  _cost_financing=_cost_financing,
-                                                                                 _credit_constraint=_credit_constraint)
+                                                                                 _credit_constraint=credit_constraint)
                 f_renovation = _renovation_rate * _stock
                 f_replace = (f_renovation * _market_share.T).T
                 result_subsidies['Average cost (Thousand euro)'].update(
@@ -5152,7 +4584,7 @@ class AgentBuildings(ThermalBuildings):
                 _market_share, _renovation_rate, _, _ = apply_endogenous_renovation(_bill_saved, _subsidies_total,
                                                                                  _cost_total * v, _supply=None,
                                                                                  _cost_financing=_cost_financing,
-                                                                                 _credit_constraint=_credit_constraint)
+                                                                                 _credit_constraint=credit_constraint)
                 f_renovation = _renovation_rate * _stock
                 f_replace = (f_renovation * _market_share.T).T
                 result_cost['Average cost (Thousand euro)'].update(
@@ -5196,7 +4628,7 @@ class AgentBuildings(ThermalBuildings):
 
             _market_share, _renovation_rate, _, _ = apply_endogenous_renovation(_bill_saved, _subsidies_total, _cost_total,
                                                                           _supply=None, _cost_financing=_cost_financing,
-                                                                          _credit_constraint=_credit_constraint)
+                                                                          _credit_constraint=credit_constraint)
 
             f_retrofit = _renovation_rate * _stock
             f_replace = (f_retrofit * _market_share.T).T
@@ -6243,32 +5675,9 @@ class AgentBuildings(ThermalBuildings):
             #         ['Heater replacement', 'Cooler adoption', 'Existing', 'Occupancy status', 'Income owner', 'Housing type', 'Wall', 'Floor',
             #         'Roof', 'Windows', 'Heating system', 'Heating system final', 'Cooling system', 'Cooling system adoption'])
             # else:
-            #===================================================================
-            # reorder levels with new desired order (original version)
-
-            #replaced_by.index = replaced_by.index.reorder_levels(
-            #    ['Heater replacement', 'Existing', 'Occupancy status', 'Income owner', 'Housing type', 'Wall', 'Floor',
-            #    'Roof', 'Windows', 'Heating system', 'Heating system final'])
-            #===================================================================
-            # reorder levels with new desired order (version Qiqi)
-            #===================================================================
-            wanted = [
-                'Heater replacement', 'Existing',
-                'Occupancy status', 'Income owner', 'Housing type',
-                'Wall', 'Floor', 'Roof', 'Windows',
-                'Heating system', 'Heating system final'
-            ]
-
-            # 只保留 replaced_by 里真实存在的
-            wanted = [l for l in wanted if l in replaced_by.index.names]
-
-            # 把其余 level（比如 Area、Income tenant、Cooling system…）按原顺序追加在末尾
-            rest = [l for l in replaced_by.index.names if l not in wanted]
-
-            order = wanted + rest
-            replaced_by.index = replaced_by.index.reorder_levels(order)
-            #===================================================================
-
+            replaced_by.index = replaced_by.index.reorder_levels(
+                ['Heater replacement', 'Existing', 'Occupancy status', 'Income owner', 'Housing type', 'Wall', 'Floor',
+                'Roof', 'Windows', 'Heating system', 'Heating system final'])
 
             # economic of switch to heat-pumps
             _, market_share = self.insulation_replacement(replaced_by, prices, cost_insulation,
@@ -6332,8 +5741,6 @@ class AgentBuildings(ThermalBuildings):
     def parse_output_run(self, prices, inputs, climate=None, step=1, taxes=None,
                          lifetime_insulation=30, social_discount_rate=0.032, bill_rebate=0,
                          coefficient_public_funding=0.2, duration_financing=10, discount_financing=0.05):
-        
-        
         """Parse output.
 
         Renovation : envelope
@@ -6370,17 +5777,8 @@ class AgentBuildings(ThermalBuildings):
 
         stock = self.simplified_stock()
 
-        def _add_by_area(output: dict, key: str, s, scale=1.0, suffix=""):
-            if s is None:
-                return
-            for area, val in s.items():
-                output[f"{key} - {area}{suffix}"] = val * scale
-
-
         output = dict()
         output['Stock (Million)'] = stock.sum() / 10 ** 6
-        if "Area" in self.stock.index.names:
-            _add_by_area(output, "Stock (Million)", stock.groupby(level="Area").sum() / 1e6)
         output['Stock existing (Million)'] = self.stock.xs(True, level='Existing').sum() / 10 ** 6
         stock_new = 0
         if False in self.stock.index.get_level_values('Existing'):
@@ -6389,8 +5787,6 @@ class AgentBuildings(ThermalBuildings):
 
         surface = self.stock * self.surface
         output['Surface (Million m2)'] = surface.sum() / 10 ** 6
-        if "Area" in self.stock.index.names:
-            _add_by_area(output, "Surface (Million m2)", surface.groupby("Area").sum() / 1e6)
         output['Surface existing (Million m2)'] = surface.xs(True, level='Existing').sum() / 10 ** 6
         surface_new = 0
         if False in self.stock.index.get_level_values('Existing'):
@@ -6408,68 +5804,19 @@ class AgentBuildings(ThermalBuildings):
         temp.index = temp.index.map(lambda x: 'Prices {} (euro/kWh)'.format(x))
         output.update(temp.T)
 
-        output['Consumption standard (TWh)'] = self.consumption_agg(prices=prices, freq='year', climate=None,
+        output['Consumption standard (TWh)'] = self.consumption_agg(prices=prices, freq='year', climate=climate,
                                                                     standard=True, agg='all')
         output['Consumption standard (kWh/m2)'] = (output['Consumption standard (TWh)'] * 10 ** 9) / (
                 output['Surface (Million m2)'] * 10 ** 6)
 
-        # =========================================================
-        # Surface (keep RAW version for Area calculations)
-        # =========================================================
-        surface_raw = self.stock * self.surface   # m2
-        output['Surface (Million m2)'] = surface_raw.sum() / 1e6
-        output['Surface existing (Million m2)'] = surface_raw.xs(True, level='Existing').sum() / 1e6
-
-        surface_new = 0
-        if False in self.stock.index.get_level_values('Existing'):
-            surface_new = surface_raw.xs(False, level='Existing').sum() / 1e6
-        output['Surface new (Million m2)'] = surface_new
-
-        # =========================================================
-        # Consumption (TWh) — aggregated energy
-        # =========================================================
-        consumption_energy = self.consumption_agg(
-            prices=prices,
-            freq='year',
-            climate=climate,
-            standard=False,
-            agg='energy',
-            bill_rebate=bill_rebate
-        )
-
+        consumption_energy = self.consumption_agg(prices=prices, freq='year', climate=None, standard=False,
+                                                  agg='energy', bill_rebate=bill_rebate)
         output['Consumption (TWh)'] = consumption_energy.sum()
         self.store_over_years[self.year].update({'Consumption (TWh)': output['Consumption (TWh)']})
+        output['Consumption (kWh/m2)'] = (output['Consumption (TWh)'] * 10 ** 9) / (
+                output['Surface (Million m2)'] * 10 ** 6)
 
-        # =========================================================
-        # Actual consumption (kWh) — DEFINE ONCE
-        # =========================================================
-        consumption = self.consumption_actual(prices, bill_rebate=bill_rebate) * self.stock
-
-        # Global kWh/m2
-        output['Consumption (kWh/m2)'] = (
-            output['Consumption (TWh)'] * 1e9
-        ) / (
-            output['Surface (Million m2)'] * 1e6
-        )
-
-        # =========================================================
-        # Area-resolved indicators
-        # =========================================================
-        if "Area" in self.stock.index.names:
-            cons_area_twh = consumption.groupby("Area").sum() / 1e9
-            surf_area_m2  = surface_raw.groupby("Area").sum() / 1e6
-
-            for area in cons_area_twh.index:
-                output[f"Consumption (TWh) - {area}"] = cons_area_twh.loc[area]
-                output[f"Surface (Million m2) - {area}"] = surf_area_m2.loc[area]
-                output[f"Consumption (kWh/m2) - {area}"] = (
-                    cons_area_twh.loc[area] * 1e9
-                ) / (
-                    surf_area_m2.loc[area] * 1e6
-                )
-
-
-        output['Consumption existing (TWh)'] = self.consumption_agg(prices=prices, freq='year', climate=climate, existing=True,
+        output['Consumption existing (TWh)'] = self.consumption_agg(prices=prices, freq='year', existing=True,
                                                                     agg='all', bill_rebate=bill_rebate)
         output['Consumption new (TWh)'] = output['Consumption (TWh)'] - output['Consumption existing (TWh)']
         output['Consumption existing (kWh/m2)'] = (output['Consumption existing (TWh)'] * 10 ** 9) / (
@@ -6516,7 +5863,7 @@ class AgentBuildings(ThermalBuildings):
         temp.index = temp.index.map(lambda x: 'Consumption {} (TWh)'.format(x))
         output.update(temp.T)
 
-        temp = self.consumption_agg(prices=prices, freq='year', climate=climate, standard=False,
+        temp = self.consumption_agg(prices=prices, freq='year', climate=None, standard=False,
                                     agg='heater', bill_rebate=bill_rebate).dropna()
         consumption_hp = sum([temp.loc[i] for i in self._resources_data['index']['Heat pumps'] if i in temp.index])
         temp.index = temp.index.map(lambda x: 'Consumption {} (TWh)'.format(x))
@@ -6554,7 +5901,7 @@ class AgentBuildings(ThermalBuildings):
                       save=os.path.join(self.path, 'consumption_day.png'),
                       format_y=lambda y, _: '{:.0f}'.format(y / 1e6), integer=False, legend=False)
 
-
+        consumption = self.consumption_actual(prices, bill_rebate=bill_rebate) * self.stock
         coefficient_backup = reindex_mi(self.coefficient_backup, consumption.index)
 
         # correct that do consider secondary heating system
@@ -6611,9 +5958,6 @@ class AgentBuildings(ThermalBuildings):
         emission_stock += consumption * (1 - coefficient_backup) * emission.loc['Wood fuel']
 
         temp = emission_stock.groupby('Existing').sum()
-        if "Area" in self.stock.index.names:
-            _add_by_area(output, "Emission (MtCO2)", emission_stock.groupby(level="Area").sum() / 1e12)
-
         temp.rename(index={True: 'Existing', False: 'New'}, inplace=True)
         temp.index = temp.index.map(lambda x: 'Emission {} (MtCO2)'.format(x))
         output.update(temp.T / 10 ** 12)
@@ -6660,9 +6004,6 @@ class AgentBuildings(ThermalBuildings):
         temp.index = temp.index.map(lambda x: 'Energy expenditures {} (Billion euro)'.format(x))
         output.update(temp.T / 10 ** 9)
         output['Energy expenditures (Billion euro)'] = energy_expenditure.sum() / 10 ** 9
-        if "Area" in self.stock.index.names:
-            _add_by_area(output, "Energy expenditures (Billion euro)", energy_expenditure.groupby(level="Area").sum() / 1e9)
-
 
         prices_wt_reindex = prices_wt.reindex(self.energy).set_axis(self.stock.index, axis=0)
         energy_expenditure = consumption * coefficient_backup * prices_wt_reindex
@@ -6695,40 +6036,17 @@ class AgentBuildings(ThermalBuildings):
         # output.update(o)
 
         if self.year > self.first_year:
-            levels = [i for i in self._replaced_by.index.names
-                    if i not in ['Heater replacement', 'Heating system final', 'Cooler adoption', 'Cooling system adoption']]
+            levels = [i for i in self._replaced_by.index.names if
+                      i not in ['Heater replacement', 'Heating system final','Cooler adoption','Cooling system adoption']]
 
-            # ---- build preferred order (old logic) ----
             if self.cooling_system_activation:
-                names_pref = ['Heater replacement', 'Cooler adoption',
-                            'Existing', 'Occupancy status', 'Income owner', 'Housing type',
-                            'Wall', 'Floor', 'Roof', 'Windows',
-                            'Heating system', 'Heating system final',
-                            'Cooling system', 'Cooling system adoption']
+                names = ['Heater replacement', 'Cooler adoption', 'Existing', 'Occupancy status', 'Income owner', 'Housing type', 'Wall',
+                        'Floor', 'Roof', 'Windows', 'Heating system', 'Heating system final', 'Cooling system', 'Cooling system adoption']
             else:
-                names_pref = ['Heater replacement',
-                            'Existing', 'Occupancy status', 'Income owner', 'Housing type',
-                            'Wall', 'Floor', 'Roof', 'Windows',
-                            'Heating system', 'Heating system final']
-
-            # ---- NEW: insert Area if present, ideally right after Existing ----
-            idx_names = list(self._replaced_by.index.names)
-
-            if 'Area' in idx_names and 'Area' not in names_pref:
-                if 'Existing' in names_pref:
-                    names_pref.insert(names_pref.index('Existing') + 1, 'Area')
-                else:
-                    names_pref.insert(0, 'Area')
-
-            # ---- NEW: final order must contain ALL levels exactly once ----
-            names = [n for n in names_pref if n in idx_names] + [n for n in idx_names if n not in names_pref]
-
-            # sanity check (optional but helpful while debugging)
-            assert len(names) == self._replaced_by.index.nlevels, (self._replaced_by.index.nlevels, len(names), names, idx_names)
-
+                names = ['Heater replacement', 'Existing', 'Occupancy status', 'Income owner', 'Housing type', 'Wall',
+                        'Floor', 'Roof', 'Windows', 'Heating system', 'Heating system final']
+                
             self._replaced_by.index = self._replaced_by.index.reorder_levels(names)
-
-
         
             # self._renovation_store['discount'] = self.add_attribute(self._renovation_store['discount'], ['Cooler adoption','Cooling system','Cooling system adoption'])
             # self._renovation_store['discount'] = self._renovation_store['discount'].reorder_levels(names)
@@ -6822,7 +6140,7 @@ class AgentBuildings(ThermalBuildings):
             # consumption saving
             if self.consumption_before_retrofit is not None:
                 consumption_before_retrofit = self.consumption_before_retrofit
-                consumption_after_retrofit = self.store_consumption(prices, emission, bill_rebate=bill_rebate, climate=None)
+                consumption_after_retrofit = self.store_consumption(prices, emission, bill_rebate=bill_rebate)
                 temp = {'{} saving (TWh/year)'.format(k.split(' (TWh)')[0]): consumption_before_retrofit[k] -
                                                                              consumption_after_retrofit[k]
                         for k in consumption_before_retrofit.keys() if 'TWh' in k}

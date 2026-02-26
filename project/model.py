@@ -70,30 +70,6 @@ def get_config(scenario=None) -> dict:
         with open(f) as file:
             return json.load(file)[scenario]
 
-#===========================================================
-# Original prepare_config function
-#===========================================================
-# def prepare_config(config):
-#    # read parameters for master file
-#    if 'file' in config.keys():
-#        temp = deepcopy(config)
-#        path = config['file']
-#        config = get_json(path)
-#        # if temp of keys in config replace values with temp
-#        for k, v in temp.items():
-#            if k in config.keys():
-#                if isinstance(v, dict):
-#                    config[k].update(v)
-#                else:
-#                    config[k] = v
-#
-#        # config.update(temp)
-#        # del config['file']
-#
-#    # read policies
-#    parse_policies(config)
-#    return config
-#===========================================================
 
 def prepare_config(config):
     # read parameters for master file
@@ -101,23 +77,16 @@ def prepare_config(config):
         temp = deepcopy(config)
         path = config['file']
         config = get_json(path)
-
-        # if temp of keys in config replace values with temp, allow update of keys
+        # if temp of keys in config replace values with temp
         for k, v in temp.items():
-            if k == 'file':
-                continue
-
             if k in config.keys():
-                if isinstance(v, dict) and isinstance(config.get(k), dict):
+                if isinstance(v, dict):
                     config[k].update(v)
-
-                elif isinstance(v, dict) and config.get(k) is None:
-                    config[k] = deepcopy(v)
-
                 else:
                     config[k] = v
-            else:
-                config[k] = deepcopy(v) if isinstance(v, dict) else v
+
+        # config.update(temp)
+        # del config['file']
 
     # read policies
     parse_policies(config)
@@ -140,10 +109,6 @@ def config2inputs(config=None, scenario=None):
         config = get_config(scenario=scenario)
 
     config = prepare_config(config)
-    print("FINAL climate_model:", config.get("climate_model", {}).get("climate_model"))
-    print("FINAL climate_zone_run:", config.get("climate_zone_run"))
-    print("FINAL adoption_cooler.activated:", config.get("adoption_cooler", {}).get("activated"))
-    print("FINAL urban_rural:", config.get("urban_rural"))
 
     year = config['start']
     stock = read_stock(config)
@@ -558,7 +523,7 @@ def stock_turnover(buildings, prices, taxes, cost_heater, cost_insulation, frequ
     buildings.logger.info('Writing output')
     if output_options == 'full':
         buildings.logger.debug('Full output')
-        stock, output = buildings.parse_output_run(prices, post_inputs, climate=buildings.first_year, step=step, taxes=taxes,
+        stock, output = buildings.parse_output_run(prices, post_inputs, climate=climate, step=step, taxes=taxes,
                                                    bill_rebate=bill_rebate)
     elif output_options == 'cost_benefit':
         buildings.logger.debug('Cost-benefit output')
@@ -664,8 +629,7 @@ def res_irf(config, path, level_logger='DEBUG'):
     """
     start_run = time()
 
-    # os.mkdir(path)
-    os.makedirs(path, exist_ok=True)
+    os.mkdir(path)
     if config['simple'].get('level_logger') is not None:
         level_logger = config['simple']['level_logger']
 
@@ -673,10 +637,6 @@ def res_irf(config, path, level_logger='DEBUG'):
     try:
         logger.info('Reading input')
         config, inputs, stock, year, policies_heater, policies_insulation, taxes = config2inputs(config)
-        # Apply climate data overrides from config (if any)
-        import project.thermal as thermal
-        thermal.set_climate_data(config.get("climate_data"))
-
 
         # delete cooling system columns if deactivated
         if not inputs['cooler_activation']:
@@ -713,12 +673,8 @@ def res_irf(config, path, level_logger='DEBUG'):
                                               inputs_dynamics['health_cost_income'],
                                               inputs_dynamics['health_cost_dpe'])
 
-        s, o = buildings.parse_output_run(
-            energy_prices.loc[buildings.first_year, :],
-            inputs_dynamics['post_inputs'],
-            taxes=taxes,
-            climate=buildings.first_year)
-
+        s, o = buildings.parse_output_run(energy_prices.loc[buildings.first_year, :], inputs_dynamics['post_inputs'],
+                                          taxes=taxes)
         stock = pd.concat((stock, s), axis=1)
         output = pd.concat((output, o), axis=1)
 
@@ -770,14 +726,45 @@ def res_irf(config, path, level_logger='DEBUG'):
             p_insulation = [p for p in policies_insulation if (year >= p.start) and (year < p.end)]
             f_built = inputs_dynamics['flow_built'].loc[:, yrs]
 
+            # ==============================================================
+            # Old code with double counting bug & hardcoded column numbers, to ask André to check
+            # if 'Cooling system' in f_built.index.names:
+            #    for idx in f_built[f_built.index.get_level_values(10)=='Electricity-Heat pump air'].index:
+            #        if idx[5]=='Electricity-Heat pump air':
+            #            idx_no_ac = tuple([e if i != 5 else 'No AC' for i,e in enumerate(idx)])
+            #            f_built.loc[idx] = f_built.loc[idx] + f_built.loc[idx] + f_built.loc[idx_no_ac]
+            #        else:
+            #            f_built.loc[idx] = 0.
+            # ==============================================================
+            # New code to fix double counting bug, with dynamic column numbers
             # change cooling systems of air/air HP in Heating system if cooling system activated
             if 'Cooling system' in f_built.index.names:
-                for idx in f_built[f_built.index.get_level_values(10)=='Electricity-Heat pump air'].index:
-                    if idx[5]=='Electricity-Heat pump air':
-                        idx_no_ac = tuple([e if i != 5 else 'No AC' for i,e in enumerate(idx)])
-                        f_built.loc[idx] = f_built.loc[idx] + f_built.loc[idx] + f_built.loc[idx_no_ac]
+                # 动态获取对应的列号，免疫任何索引变化
+                idx_cool = f_built.index.names.index('Cooling system')
+                idx_heat = f_built.index.names.index('Heating system')
+                
+                for idx in f_built[f_built.index.get_level_values(idx_cool)=='Electricity-Heat pump air'].index:
+                    if idx[idx_heat] == 'Electricity-Heat pump air':
+                        # 将 tuple 转为 list 修改 Cooling system 为 'No AC'
+                        idx_list = list(idx)
+                        idx_list[idx_cool] = 'No AC'
+                        idx_no_ac = tuple(idx_list)
+                        
+                        # 安全获取 'No AC' 的数值
+                        if idx_no_ac in f_built.index:
+                            val_no_ac = f_built.loc[idx_no_ac]
+                        else:
+                            val_no_ac = 0.0
+                            
+                        # 修正作者的双倍印钞Bug：把 'No AC' 加过来
+                        f_built.loc[idx] = f_built.loc[idx] + val_no_ac
+                        
+                        # 质量守恒：把转移走的 'No AC' 清零
+                        if idx_no_ac in f_built.index:
+                            f_built.loc[idx_no_ac] = 0.0
                     else:
-                        f_built.loc[idx] = 0.
+                        f_built.loc[idx] = 0.0
+            # ============================================================== 
 
             if isinstance(f_built, pd.DataFrame):
                 f_built = f_built.sum(axis=1).rename(year)
@@ -809,7 +796,7 @@ def res_irf(config, path, level_logger='DEBUG'):
                                              demolition_rate=inputs_dynamics['demolition_rate'],
                                              exogenous_social=inputs.get('exogenous_social'),
                                              output_options=config['output'],
-                                             climate=year,
+                                             climate=config.get('climate'),
                                              prices_before=prices_before,
                                              carbon_content=carbon_content,
                                              carbon_content_before=carbon_content_before,
